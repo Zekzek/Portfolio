@@ -9,7 +9,7 @@ const SLOT_COUNT = 4;
 const TARGETS = {
   lcd:    { w: 320, h: 480, label: 'LCD 4" · 320×480' },
   grey:   { w: 540, h: 960, label: 'E-paper 4.7" greyscale · 540×960', grey: true },
-  nfc:    { w: 300, h: 400, label: 'NFC tag 4.2" black & white · 300×400', pal: 'bw' },
+  nfc:    { w: 300, h: 400, label: 'NFC tag 4.2" black & white · 300×400', pal: 'bw', plainMana: true },
   epaper: { w: 400, h: 600, label: 'E-paper 4" colour · 400×600', pal: 'spectra6' },
   phone:  { w: 672, h: 936, label: 'Phone · full size' },
 };
@@ -25,8 +25,8 @@ const CARD_TYPES = ['artifact', 'creature', 'enchantment', 'land', 'planeswalker
 // Where things sit on a card image, as fractions of width/height: [x0, y0, x1, y1].
 // Measured on Scryfall scans of the 2015 (M15) and 2003 (8th edition) frames.
 const FRAMES = {
-  '2015': { name: [0.072, 0.047, 0.70, 0.098], type: [0.072, 0.566, 0.86, 0.613], pt: [0.78, 0.894, 0.928, 0.957] },
-  '2003': { name: [0.085, 0.053, 0.70, 0.103], type: [0.085, 0.566, 0.80, 0.613], pt: [0.748, 0.894, 0.922, 0.955] },
+  '2015': { name: [0.072, 0.047, 0.70, 0.098], type: [0.072, 0.566, 0.86, 0.613], pt: [0.78, 0.894, 0.928, 0.957], costRight: 0.925 },
+  '2003': { name: [0.085, 0.053, 0.70, 0.103], type: [0.085, 0.566, 0.80, 0.613], pt: [0.748, 0.894, 0.922, 0.955], costRight: 0.915 },
 };
 const ART_BOTTOM = 0.555;   // banner sits just above the type line
 const PATCH_LAYOUTS = ['normal', 'transform', 'modal_dfc', 'token', 'double_faced_token', 'meld', 'adventure'];
@@ -211,6 +211,15 @@ function fitFont(ctx, text, maxW, size, weight = '700', family = 'Georgia, "Time
 
 function colorDots(ctx, colors, x, cy, r) {
   const list = colors.length ? COLOR_ORDER.filter((c) => colors.includes(c)) : ['C'];
+  if (plainMana) {   // black & white: the colour letters as text ("B", "UR")
+    const f = ctx.font, b = ctx.textBaseline;
+    ctx.font = `800 ${Math.round(r * 2.4)}px system-ui, sans-serif`; ctx.textBaseline = 'middle'; ctx.fillStyle = '#111';
+    const t = list.join('');
+    ctx.fillText(t, x, cy);
+    const w = ctx.measureText(t).width;
+    ctx.font = f; ctx.textBaseline = b;
+    return x + w + r * 0.6;
+  }
   for (const c of list) {
     ctx.beginPath(); ctx.arc(x + r, cy, r, 0, Math.PI * 2);
     ctx.fillStyle = MANA[c]; ctx.fill();
@@ -294,6 +303,11 @@ async function renderImage(base, ctx, W, H, f, o) {
   if (usesPatches(f)) {
     const fr = FRAMES[f.frame];
     if (c.name) patch(ctx, W, H, fr.name, o.name);
+    const n = symbols(f.mana_cost).length;
+    if (plainMana && n) {   // printed mana symbols are unreadable in 1-bit: cover them with text
+      const w = Math.max(0.12, n * 0.052 + 0.03);
+      patch(ctx, W, H, [fr.costRight - w, fr.name[1], fr.costRight, fr.name[3]], costText(f.mana_cost), { center: true });
+    }
     if (c.type || c.colors) patch(ctx, W, H, fr.type, o.type_line, { dots: c.colors ? o.colors : null });
     if (c.pt) patch(ctx, W, H, fr.pt, `${o.power ?? '?'}/${o.toughness ?? '?'}`, { center: true });
     if (o.addText) banner(ctx, W, H, [o.addText], ART_BOTTOM);
@@ -314,7 +328,18 @@ async function renderImage(base, ctx, W, H, f, o) {
 function tokenize(text) {
   return text.split('\n').map((para) => para.split(/\s+/).filter(Boolean).map((w) => w.match(/\{[^}]+\}|[^{]+/g)));
 }
-const segW = (ctx, seg, fs) => seg.startsWith('{') ? fs : ctx.measureText(seg).width;
+const segW = (ctx, seg, fs) => !seg.startsWith('{') ? ctx.measureText(seg).width : plainMana ? plainSymW(ctx, seg, fs) : fs;
+
+// Plain-text mana (for black & white panels): {3}{U}{R} -> "3UR", hybrids in brackets.
+const symbols = (cost) => (cost || '').match(/\{[^}]+\}/g) || [];
+const symLabel = (sym) => sym.replace(/[{}]/g, '');
+const costText = (cost) => symbols(cost).map((s) => { const l = symLabel(s); return l.includes('/') ? `(${l})` : l; }).join('');
+const SYM_FONT = (fs) => `800 ${Math.round(fs * 0.8)}px system-ui, sans-serif`;
+function plainSymW(ctx, sym, fs) {
+  const save = ctx.font; ctx.font = SYM_FONT(fs);
+  const w = ctx.measureText(symLabel(sym)).width + fs * 0.4;
+  ctx.font = save; return w;
+}
 const wordW = (ctx, word, fs) => word.reduce((a, s) => a + segW(ctx, s, fs), 0);
 
 function symColor(sym) {
@@ -342,7 +367,17 @@ function layoutParas(ctx, paras, fs, maxW) {
   return lines;
 }
 
+// Returns the width it used.
 function drawSym(ctx, sym, x, cy, fs) {
+  if (plainMana) {   // a letter in a thin box: crisp on a 1-bit panel
+    const w = plainSymW(ctx, sym, fs), h = fs * 0.95, save = ctx.font;
+    roundRect(ctx, x + fs * 0.05, cy - h / 2, w - fs * 0.1, h, fs * 0.18);
+    ctx.lineWidth = Math.max(1, fs * 0.08); ctx.strokeStyle = '#111'; ctx.stroke();
+    ctx.font = SYM_FONT(fs); ctx.fillStyle = '#111'; ctx.textAlign = 'center';
+    ctx.fillText(symLabel(sym), x + w / 2, cy + fs * 0.03);
+    ctx.font = save; ctx.textAlign = 'left';
+    return w;
+  }
   const [bg, ink, label] = symColor(sym);
   const r = fs * 0.46;
   ctx.beginPath(); ctx.arc(x + r, cy, r, 0, Math.PI * 2);
@@ -352,6 +387,7 @@ function drawSym(ctx, sym, x, cy, fs) {
   ctx.font = `700 ${fs * (label.length > 2 ? 0.42 : 0.62)}px system-ui, sans-serif`;
   ctx.fillText(label, x + r, cy + fs * 0.03);
   ctx.font = save; ctx.textAlign = 'left';
+  return fs;
 }
 
 async function renderText(base, ctx, W, H, f, o, note) {
@@ -361,13 +397,20 @@ async function renderText(base, ctx, W, H, f, o, note) {
   let y = pad;
 
   // name + cost
-  const costToks = (f.mana_cost || '').match(/\{[^}]+\}/g) || [];
-  const nameFs = Math.round(H * 0.052), costW = costToks.length * nameFs * 0.95;
-  const nfs = fitFont(ctx, o.name, W - pad * 2 - costW - pad * 0.5, nameFs, '700', 'system-ui, sans-serif');
+  const costToks = symbols(f.mana_cost);
+  const nameFs = Math.round(H * 0.052);
+  let costW = costToks.length * nameFs * 0.95;
+  if (plainMana && costToks.length) { ctx.font = `800 ${nameFs}px system-ui, sans-serif`; costW = ctx.measureText(costText(f.mana_cost)).width; }
+  fitFont(ctx, o.name, W - pad * 2 - costW - pad * 0.5, nameFs, '700', 'system-ui, sans-serif');
   ctx.fillStyle = o.changed.name ? ACCENT : '#111';
   ctx.fillText(o.name, pad, y + nameFs / 2);
-  let cx = W - pad - costW;
-  for (const t of costToks) { drawSym(ctx, t, cx, y + nameFs / 2, nameFs * 0.9); cx += nameFs * 0.95; }
+  if (plainMana) {
+    ctx.font = `800 ${nameFs}px system-ui, sans-serif`; ctx.fillStyle = '#111'; ctx.textAlign = 'right';
+    ctx.fillText(costText(f.mana_cost), W - pad, y + nameFs / 2); ctx.textAlign = 'left';
+  } else {
+    let cx = W - pad - costW;
+    for (const t of costToks) { drawSym(ctx, t, cx, y + nameFs / 2, nameFs * 0.9); cx += nameFs * 0.95; }
+  }
   y += nameFs * 1.25;
 
   // art strip
@@ -416,7 +459,7 @@ async function renderText(base, ctx, W, H, f, o, note) {
     l.toks.forEach((word, i) => {
       if (i) x += space;
       for (const seg of word) {
-        if (seg.startsWith('{')) { drawSym(ctx, seg, x, cy, fs * 0.92); x += fs; ctx.fillStyle = l.color; }
+        if (seg.startsWith('{')) { drawSym(ctx, seg, x, cy, fs * 0.92); x += segW(ctx, seg, fs); ctx.fillStyle = l.color; }
         else { ctx.fillText(seg, x, cy); x += ctx.measureText(seg).width; }
       }
     });
@@ -485,6 +528,7 @@ function changesFooter(ctx, W, H, top, o) {
 const SPECTRA6 = [[25, 30, 33], [232, 232, 226], [239, 222, 68], [178, 19, 24], [33, 87, 186], [18, 95, 32]];
 const PALETTES = { spectra6: SPECTRA6, bw: [[0, 0, 0], [255, 255, 255]] };   // [1] is each panel's white
 let paper = '#fbfaf6';
+let plainMana = false;   // set per render from the display type
 function dither(ctx, W, H, pal = SPECTRA6) {
   const img = ctx.getImageData(0, 0, W, H), d = img.data;
   const buf = new Float32Array(W * H * 3);
@@ -534,7 +578,14 @@ function quantize(ctx, W, H, pal = SPECTRA6) {
 const canvases = Array.from({ length: SLOT_COUNT }, () => document.createElement('canvas'));
 let renderSeq = Array(SLOT_COUNT).fill(0);
 
-async function renderSlot(i) {
+// One render at a time: `paper` and `plainMana` are set per render, and renders await images.
+let renderChain = Promise.resolve();
+function renderSlot(i) {
+  renderChain = renderChain.then(() => renderSlotNow(i)).catch((e) => console.error(e));
+  return renderChain;
+}
+
+async function renderSlotNow(i) {
   const s = state.slots[i], cv = canvases[i];
   const T = TARGETS[s.target] || TARGETS.lcd;
   const seq = ++renderSeq[i];
@@ -545,6 +596,7 @@ async function renderSlot(i) {
   const base = layer(), over = layer();
   // Background in the panel's own white, so it doesn't dither into speckles.
   paper = T.pal ? `rgb(${PALETTES[T.pal][1].join(',')})` : T.grey ? '#fff' : '#fbfaf6';
+  plainMana = !!T.plainMana;
   if (s.card) {
     const f = faceOf(s), o = applyOv(f, s.ov);
     // The card image keeps its own shape (672:936), fitted inside the screen.
@@ -696,7 +748,27 @@ function wireUI() {
     save(); renderSlot(+to); status(`Copied to display ${+to + 1}.`);
   };
   $('fullBtn').onclick = openFull;
+  $('shareBtn').onclick = shareImage;
   $('full').onclick = closeFull;
+}
+
+// ---------- share (hand the picture to another app, e.g. an NFC tag's) ----------
+
+async function shareImage() {
+  const s = slot(); if (!s.card) return;
+  const cv = canvases[state.active], name = faceOf(s).name;
+  const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+  const file = new File([blob], `${name.replace(/[^\w]+/g, '-').toLowerCase()}-${cv.width}x${cv.height}.png`, { type: 'image/png' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); }
+    catch (e) { if (e.name !== 'AbortError') status('Share: ' + e.message, true); }
+    return;
+  }
+  // No share sheet (e.g. desktop): save the file instead.
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  status(`Saved ${file.name}.`);
 }
 
 // ---------- full screen (phone as the display) ----------
