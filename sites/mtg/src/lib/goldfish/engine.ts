@@ -1,9 +1,11 @@
-// Goldfish games: one player, no opponents' cards, a few turns. The player is a set of plain heuristics:
-// keep a sensible hand, play the land that does the most, ramp early, spend the mana, attack an empty board.
-// Every choice it makes with alternatives is written to the turn log, so the log can be checked by hand.
+// Goldfish games: a table of players, each a set of plain heuristics: keep a sensible hand, play the land that
+// does the most, ramp early, spend the mana, attack. Alone (a goldfish game) nothing is blocked, countered or
+// removed. At a table (playTable) the other seats are fixed opponents (MTG/Goldfish/opponents): the same cards in
+// the same order every game, deciding by the same rules every time, so their play changes only when the game does.
+// Every choice with alternatives is written to the turn log, so the log can be checked by hand.
 import type { Cards, Deck } from "../types.ts";
 import { ANY, colorsOf, costText, costValue, maxX, pay, potential, type Color, type Cost, type ManaAbility, type Source } from "./mana.ts";
-import { BASIC_TYPES, model, type Opp, type Amount, type CardFilter, type Effect, type LandFilter, type LandModel, type Model } from "./tagger.ts";
+import { BASIC_TYPES, interactive, model, type Opp, type Amount, type CardFilter, type Effect, type LandFilter, type LandModel, type Model, type TargetSpec } from "./tagger.ts";
 import { forgeModel } from "./forge.ts";
 
 // of: the card whose adventure/omen half this is; prepFrom: the prepared creature (its uid) whose spell copy this is
@@ -12,11 +14,16 @@ export interface GameCard { uid: number; name: string; m: Model; of?: GameCard; 
 interface Perm {
   uid: number;
   card: GameCard;
+  owner: Player; // whose card (or token) it is; its controller is the player whose battlefield it's on
   tapped: boolean;
   sick: boolean;
   token?: "Treasure" | "Gold" | "Lander" | "creature" | "stolen" | "rock";
-  borrowed?: boolean; // stolen until end of turn
+  borrowed?: Player; // stolen until end of turn, from this player
   power: number;
+  toughness: number;
+  damage?: number; // marked this turn
+  deathtouched?: boolean;
+  exiled?: { card: GameCard; owner: Player }[]; // Oblivion Ring: what it holds
   asLand?: LandModel; // a land (or an MDFC played as its land face)
   chosen?: Color[]; // a pathway's face
   level?: number;
@@ -41,6 +48,41 @@ export interface TurnLog {
   // it's short of the total, "colors" when the total is there but not the colours. Held cards aren't counted.
   unaffordable: { name: string; cost: string; why: "mana" | "colors" }[];
   events: Record<string, number>; // what happened this turn: landfall, explore, exploreLand, lifeGain, steal, borrow, copy, tokens, spells
+  life: number; // ours, at the end of the round
+  // At a table: each opponent at the end of the round (after every seat's turn).
+  table?: { name: string; life: number; power: number; mana: number; alive: boolean }[];
+  over?: boolean; // the game had already ended: the board is carried forward (empty if we lost)
+}
+
+/** How a seat at the table decides. Every number is a weight or a threshold for the same rules. */
+export interface Policy {
+  lowLife: number; // attack whoever is lowest
+  threat: number; // attack (and remove) whoever is most dangerous
+  keepBack: number; // 0-1: how much life it keeps safe from the biggest attack coming back, by holding blockers
+  counterMin: number; // a spell's value worth a counterspell
+  removalMin: number; // a target's value worth a removal spell
+  wipeAt: number; // how far behind on board before a board wipe
+  burnFace: boolean; // burn spells may go at a player
+  blocks: "good" | "trade"; // only free blocks, or trades too
+  holdCounter?: boolean; // keeps mana up for a counterspell in hand
+}
+export const DEFAULT_POLICY: Policy = { lowLife: 1, threat: 1, keepBack: 0.5, counterMin: 4, removalMin: 3, wipeAt: 8, burnFace: false, blocks: "trade" };
+
+/** A fixed opponent (MTG/Goldfish/opponents/<id>.json): the library is in this order, top first; the first
+ *  seven are the opening hand, and the rest of the 99 is `pad` (basic lands, in turn). */
+export interface OpponentSpec { id?: string; name: string; archetype: string; note?: string; colors: string; commander: string; policy: Policy; library: string[]; pad?: string[] }
+
+/** What happened at the table, from our seat. */
+export interface TableResult {
+  opponents: string[];
+  result: "won" | "lost" | "unfinished";
+  endTurn: number; // the turn the game ended on (or the last one played)
+  place: number; // 1 = won; 4 = first out
+  died?: { turn: number; by: string; how: string };
+  out: { name: string; turn: number; by: string; how: string }[]; // opponents, as they were eliminated
+  hurt: { turn: number; what: string; by: string; how: string }[]; // what the table did to us: removal, theft, counters
+  dealt: Record<string, number>; // life we took from each opponent
+  taken: Record<string, number>; // life each opponent took from us
 }
 
 /** One nonland permanent on the battlefield, for the engine checks (report.ts). */
@@ -87,6 +129,7 @@ export interface GameResult {
   unmodelled: Record<string, string[]>; // cards cast whose text was partly ignored
   finalHand: { name: string; why: string }[]; // spells still in hand after the last turn, and why
   oracleOnly: string[]; // cards read from oracle text because they have no Forge script
+  table?: TableResult;
 }
 
 export interface GoldfishOptions { turns?: number; seed?: number; scripts?: Record<string, string> }
@@ -125,6 +168,7 @@ export function idle(m: Model, text = ""): boolean {
     m.magecraft, m.upkeep, m.endStep, m.equippedAttack ?? [], m.dies ?? []];
   if (effects.some((e) => e.length) || m.activated.length) return false;
   if (m.lifeGained?.length || m.castTriggers?.length || m.lifelink || m.landToYard?.length) return false;
+  if (m.tableTriggers?.length || m.leaves?.length || m.allyAttacks?.length) return false;
   if (m.extraLands || m.landsFromGraveyard || m.landsFromTop || m.landsUntapped || m.reducers.length || m.affinity) return false;
   if (m.noPermanents || m.manaCascade || m.extraTreasure || m.bigTreasure || m.cascade || m.grantsCascade) return false;
   if (m.equip || m.pumps?.length || m.doubleStrike) return false;
@@ -158,7 +202,22 @@ export function mainType(deck: Deck, cards: Cards): string | undefined {
   return [...n.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
 }
 
-export class Game {
+export class Player {
+  table: Table;
+  seat: number;
+  name: string;
+  policy: Policy;
+  alive = true;
+  decked = false;
+  fixed: boolean; // a fixed opponent: library in a set order, no mulligans
+  lastHit?: { by: string; how: string }; // who last took life from us, and how
+  commanderDamage = new Map<string, number>(); // combat damage from each commander ("seat:name")
+  hurt: TableResult["hurt"] = [];
+  dealt: Record<string, number> = {};
+  taken: Record<string, number> = {};
+  combatTarget?: Player; // the player we're attacking this combat
+  combatAttackers?: Perm[];
+  private emitDepth = 0;
   library: GameCard[] = [];
   hand: GameCard[] = [];
   graveyard: GameCard[] = [];
@@ -178,7 +237,6 @@ export class Game {
   events: Record<string, number> = {};
   private lifeDepth = 0;
   private chosenColor: Color | undefined; // Prism Ring and the like: the deck's most common colour
-  log: string[] = [];
   castThisTurn: string[] = [];
   pendingCascade = false; // Codie's mana was used: the next spell cascades into an instant or sorcery
   delayedReturn: GameCard[] = []; // flickered until the end step (Eerie Interlude)
@@ -193,10 +251,18 @@ export class Game {
   oracleOnly: string[] = [];
   private total = 0;
 
-  /** `scripts`: Forge rules scripts by card name (MTG/DeckSite/data/forge_scripts.json); cards without one are read from oracle text. */
-  constructor(deck: Deck, cards: Cards, seed: number, scripts: Record<string, string> = {}) {
+  /** `scripts`: Forge rules scripts by card name (MTG/DeckSite/data/forge_scripts.json); cards without one are read from oracle text.
+   *  `opts.fixed`: a fixed opponent's library order (top first), played without shuffling or mulligans. */
+  constructor(deck: Deck, cards: Cards, seed: number, scripts: Record<string, string> = {}, opts: { table?: Table; seat?: number; policy?: Policy; fixed?: string[] } = {}) {
     this.seed = seed;
     this.random = rng(seed);
+    this.table = opts.table ?? new Table(true);
+    this.seat = opts.seat ?? 0;
+    this.name = deck.name;
+    this.policy = opts.policy ?? DEFAULT_POLICY;
+    this.fixed = !!opts.fixed;
+    this.uid = this.seat * 1_000_000;
+    if (opts.fixed) deck = { ...deck, categories: [{ name: "Library", cards: opts.fixed.map((name) => ({ name, count: 1 })) }] } as Deck;
     const chosenType = mainType(deck, cards);
     const models = new Map<string, Model>();
     const make = (name: string): GameCard => {
@@ -229,8 +295,16 @@ export class Game {
   }
 
   // ---------- small helpers ----------
-  private say(line: string) { this.log.push(line); }
+  // At a table every seat writes to one log; other seats' lines carry their name.
+  private say(line: string) { this.table.log.push(this.seat === 0 ? line : line.replace(/^(\s*)/, `$1[${this.name}] `)); }
   private ev(k: string, n = 1) { this.events[k] = (this.events[k] ?? 0) + n; }
+  /** A model's card text that's held back from casting. At a table, removal and wipes are cast when there's
+   *  something worth hitting; counterspells only answer a spell (tryCounter). */
+  private held(m: Model): boolean {
+    if (!m.hold) return false;
+    if (this.table.solo) return true;
+    return !interactive(m) || m.spell.some((e) => e.k === "counter");
+  }
   private shuffle() {
     const a = this.library;
     for (let i = a.length - 1; i > 0; i--) {
@@ -240,12 +314,14 @@ export class Game {
   }
   private draw(n = 1, why = "") {
     const got: string[] = [];
-    for (let i = 0; i < n && this.library.length; i++) {
+    for (let i = 0; i < n; i++) {
+      if (!this.library.length) { if (!this.table.solo) this.decked = true; break; }
       const c = this.library.shift()!;
       this.hand.push(c);
       got.push(c.name);
     }
     if (got.length) this.say(`${why || "Draw"}: ${got.join(", ")}`);
+    if (!this.table.solo) for (let i = 0; i < got.length; i++) this.table.emit("draw", this, {});
   }
   private onBattlefield(pred: (m: Model) => boolean) { return this.bf.filter((p) => pred(p.card.m)); }
   private isCreature(p: Perm) { return p.token === "creature" || (p.card.m.types.includes("Creature") && !p.asLand); }
@@ -325,6 +401,10 @@ export class Game {
     }
     // Delve: exile cards from the graveyard to pay generic mana.
     if (m.delve) cost.generic = Math.max(0, cost.generic - this.graveyard.length);
+    // "Costs {1} less for each creature on the battlefield" (everyone's, at a table).
+    if (m.selfReduce) cost.generic = Math.max(0, cost.generic - (this.table.solo ? this.count(m.selfReduce, m.name) : this.table.players.filter((q) => q.alive).reduce((n, q) => n + q.count(m.selfReduce!, m.name), 0)));
+    // Opponents' taxes (Grand Arbiter Augustin IV).
+    if (!this.table.solo) for (const q of this.opps) for (const p of q.bf) if (p.card.m.taxOpp && !p.token) cost.generic += p.card.m.taxOpp;
     return cost;
   }
 
@@ -347,10 +427,16 @@ export class Game {
   /** A castable card with the cost it would be paid at (X chosen). */
   private castable(c: GameCard, fromCommand: boolean): { cost: Cost; x: number } | null {
     const m = c.m;
-    if (m.hold || m.types.includes("Land")) return null;
+    if (this.held(m) || m.types.includes("Land")) return null;
     const permanent = !m.types.includes("Instant") && !m.types.includes("Sorcery");
     if (permanent && this.statics().noPermanents) return null;
     if (m.spell.some((e) => e.k === "flicker") && !this.flickerTargets(1).length) return null;
+    // At a table: removal, wipes and theft only when there's something worth it (creatures are cast regardless).
+    if (!this.table.solo && !m.types.includes("Creature")) {
+      if (interactive(m) && this.interactionScore(m) < 0) return null;
+      const theft = [...m.spell, ...m.etb].find((e) => e.k === "steal" || e.k === "copyOpp");
+      if (theft && (theft.k === "steal" || theft.k === "copyOpp") && !this.theftTargets(theft.what, theft.k === "steal" ? theft.until : "permanent").length) return null;
+    }
     const cost = this.costOf(c, fromCommand);
     const src = this.sources();
     const creature = m.types.includes("Creature");
@@ -372,6 +458,7 @@ export class Game {
     if (fromCommand) v += 2.5;
     if (c.prepFrom != null) v += 1 + (this.bf.some((p) => p.card.m.copyPrepared) ? m.mv + (m.role === "draw" ? 1 : 0) : 0);
     if (m.extraLands && this.landOptions().length > 1) v += 2;
+    if (!this.table.solo && interactive(m)) v += 2 + Math.max(0, this.interactionScore(m));
     return v;
   }
 
@@ -390,6 +477,8 @@ export class Game {
       .map((o) => ({ ...o, how: this.castable(o.card, o.fromCommand) }))
       .filter((o) => o.how);
     if (!cands.length) return null;
+    // A seat that holds up counterspells keeps the mana for its cheapest one (a board wipe goes anyway).
+    const reserve = mode === "main" && this.policy.holdCounter && !this.table.solo ? this.counterReserve() : null;
     let best: { i: number; score: number } | null = null;
     for (let i = 0; i < cands.length; i++) {
       const a = cands[i];
@@ -401,6 +490,7 @@ export class Game {
       const am = a.card.m;
       if (am.mana && (!am.types.includes("Creature") || am.haste)) rest.push({ id: "new", label: am.name, ability: am.mana, keep: 0 });
       for (const e of [...am.etb, ...am.spell]) if (e.k === "treasure" && !e.tapped) for (let t = 0; t < (typeof e.n === "number" ? e.n : 1); t++) rest.push({ id: `t${t}`, label: "Treasure", ability: { cost: 0, out: [ANY], sac: true }, keep: 10 });
+      if (reserve && !am.spell.some((e) => e.k === "wipe") && !pay(rest, reserve)) continue;
       let follow = 0;
       for (let j = 0; j < cands.length; j++) {
         if (j === i || cands[j].card.name === a.card.name) continue;
@@ -413,7 +503,8 @@ export class Game {
       const score = this.value(a.card, a.fromCommand) + a.how!.x + follow - costValue(a.how!.cost) * 0.01;
       if (!best || score > best.score) best = { i, score };
     }
-    const pick = cands[best!.i];
+    if (!best) return null;
+    const pick = cands[best.i];
     return { card: pick.card, fromCommand: pick.fromCommand, cost: pick.how!.cost, x: pick.how!.x, others: cands.filter((_, i) => i !== best!.i).map((o) => o.card.name) };
   }
 
@@ -460,6 +551,15 @@ export class Game {
       if (color && !m.colors.includes(color)) continue;
       this.resolve(ct.effects, `${p.card.name} (spell cast)`, 0, p);
     }
+    // At a table: other players' "whenever an opponent casts" triggers, then their chance to counter it.
+    if (!this.table.solo) {
+      this.table.emit("cast", this, { m });
+      if (!m.uncounterable && this.table.counter(this, card)) {
+        if (fromCommand) this.command.push(card);
+        else if (card.prepFrom == null) this.graveyard.push(card.of ?? card);
+        return;
+      }
+    }
     if (m.types.includes("Instant") || m.types.includes("Sorcery")) {
       for (const p of this.bf) if (p.card.m.magecraft.length) this.resolve(p.card.m.magecraft, p.card.name);
       this.resolve(m.spell, card.name, x);
@@ -493,7 +593,7 @@ export class Game {
       if (kind && c.m.mv < card.m.mv) {
         exiled.pop();
         const permanent = !c.m.types.includes("Instant") && !c.m.types.includes("Sorcery");
-        const ok = !c.m.hold && !(permanent && this.statics().noPermanents) && !c.m.cost.x;
+        const ok = !this.held(c.m) && !(permanent && this.statics().noPermanents) && !c.m.cost.x;
         this.say(`  ${spellsOnly ? "Codie exiles until" : "Cascade into"} ${c.name}${ok ? "" : ` (not cast: ${c.m.hold ?? "can't"})`}`);
         if (ok) this.cast(c, false, { generic: 0, pips: [], x: 0 }, 0, [], true);
         else exiled.push(c);
@@ -511,11 +611,12 @@ export class Game {
 
   private enter(card: GameCard, tapped = false) {
     const m = card.m;
-    const p: Perm = { uid: card.uid, card, tapped, sick: true, power: m.power };
+    const p: Perm = { uid: card.uid, card, owner: this, tapped, sick: true, power: m.power, toughness: m.toughness };
     this.bf.push(p);
     if (m.entersPrepared) this.setPrepared(p, "enters prepared");
-    this.resolve(m.etb, card.name);
+    this.resolve(m.etb, card.name, 0, p);
     if (this.isCreature(p)) this.creatureEntered(p);
+    if (!this.table.solo) this.table.emit("enters", this, { m, perm: p });
   }
 
   /** A prepare creature becomes prepared: a copy of its spell waits in exile. */
@@ -592,28 +693,58 @@ export class Game {
     return Math.max(0, n) + plus;
   }
 
-  /** A creature's power right now: printed or counted, plus lords and Equipment. */
+  /** Whose battlefield a permanent is on (its controller). */
+  ctl(p: Perm): Player {
+    if (this.bf.includes(p)) return this;
+    return this.table.players.find((q) => q.bf.includes(p)) ?? this;
+  }
+  private pumpHits(pump: { affected: string; color?: Color }, m: Model): boolean {
+    if (pump.color && !m.colors.includes(pump.color)) return false;
+    return pump.affected === "Creature" || m.subtypes.includes(pump.affected) || m.subtypes.includes("Shapeshifter");
+  }
+
+  /** A creature's power right now: printed or counted, plus lords and Equipment (its controller's). */
   private powerOf(p: Perm): number {
     const m = p.card.m;
+    const c = this.ctl(p);
     let pw = p.power;
-    if (m.powerFrom) pw = m.powerFrom.startsWith("+") ? p.power + this.count(m.powerFrom.slice(1), m.name) : this.count(m.powerFrom, m.name);
-    for (const q of this.bf) {
+    if (m.powerFrom) pw = m.powerFrom.startsWith("+") ? p.power + c.count(m.powerFrom.slice(1), m.name) : c.count(m.powerFrom, m.name);
+    for (const q of c.bf) {
       for (const pump of q.card.m.pumps ?? []) {
         if (pump.other && q === p) continue;
-        if (pump.affected === "Creature" || m.subtypes.includes(pump.affected) || m.subtypes.includes("Shapeshifter")) pw += pump.power;
+        if (this.pumpHits(pump, m)) pw += pump.power;
       }
       if (q.attachedTo === p.uid) pw += q.card.m.equipPower ?? 0;
     }
     return pw;
   }
 
+  /** Toughness right now: printed plus counters, lords and damage already marked. */
+  private toughnessOf(p: Perm): number {
+    const m = p.card.m;
+    let t = p.toughness;
+    for (const q of this.ctl(p).bf) for (const pump of q.card.m.pumps ?? []) {
+      if (pump.other && q === p) continue;
+      if (pump.toughness && this.pumpHits(pump, m)) t += pump.toughness;
+    }
+    return t;
+  }
+
   /** Haste or double strike: printed, from a lord (Thrumming Hivepool), or from Equipment. */
   private has(p: Perm, kw: "Haste" | "Double Strike" | "Lifelink"): boolean {
     const m = p.card.m;
-    if (kw === "Haste" ? m.haste || p.borrowed : kw === "Lifelink" ? m.lifelink : m.doubleStrike) return true;
-    return this.bf.some((q) =>
+    if (kw === "Haste" ? m.haste || !!p.borrowed : kw === "Lifelink" ? m.lifelink : m.doubleStrike) return true;
+    return this.ctl(p).bf.some((q) =>
       (q.attachedTo === p.uid && q.card.m.equipKeywords?.includes(kw)) ||
-      (q.card.m.pumps ?? []).some((pump) => pump.keywords?.includes(kw) && (pump.affected === "Creature" || m.subtypes.includes(pump.affected) || m.subtypes.includes("Shapeshifter"))));
+      (q.card.m.pumps ?? []).some((pump) => pump.keywords?.includes(kw) && this.pumpHits(pump, m)));
+  }
+
+  /** A combat keyword: printed, or from a lord or Equipment. */
+  private kw(p: Perm, k: string): boolean {
+    if (k === "Double Strike" || k === "Haste" || k === "Lifelink") return this.has(p, k);
+    if (p.card.m.kw?.includes(k)) return true;
+    const m = p.card.m;
+    return this.ctl(p).bf.some((q) => (q.attachedTo === p.uid && q.card.m.equipKeywords?.includes(k)) || (q.card.m.pumps ?? []).some((pump) => pump.keywords?.includes(k) && this.pumpHits(pump, m)));
   }
 
   /** Put an unattached Equipment on the best creature that can attack this turn. */
@@ -666,7 +797,7 @@ export class Game {
       this.say(`  ${who} explores: ${top.name} (land) to hand`);
       return;
     }
-    if (p) p.power += 1;
+    if (p) { p.power += 1; p.toughness += 1; }
     // Keep it only if we'd want to draw it next turn: castable then, and either ramp/draw or the hand is short of
     // plays. Otherwise bin it, so the next explore sees a new card (and maybe a land).
     const next = this.lands().length + 1;
@@ -682,8 +813,9 @@ export class Game {
     }
   }
 
-  /** Steal an opponent's mana rock or dork (what's assumed to be across the table early on). */
-  private steal(n: number, what: Opp[], until: "eot" | "permanent", give: boolean, from: string) {
+  /** Steal an opponent's mana rock or dork (alone: what's assumed to be across the table early on). */
+  private steal(n: number, what: Opp[], until: "eot" | "permanent", give: boolean, from: string, all = false) {
+    if (!this.table.solo) { this.stealAtTable(n, what, until, give, from, all); return; }
     for (let i = 0; i < n; i++) {
       // For good: a rock taps right away. For a turn: a dork, untapped and hasty, so it taps and can attack.
       let kind: Opp = until === "permanent" ? (what.includes("rock") ? "rock" : "dork") : what.includes("dork") ? "dork" : "rock";
@@ -695,13 +827,27 @@ export class Game {
         gave = `, giving ${g.name}`;
       }
       const p = this.oppPiece(kind);
-      if (until === "eot") { p.borrowed = true; p.sick = false; }
+      if (until === "eot") { p.borrowed = this; p.sick = false; }
       this.ev(until === "eot" ? "borrow" : "steal");
       this.say(`  ${from}: ${until === "eot" ? "borrows" : "steals"} ${p.card.name}${until === "eot" ? " until end of turn" : ""}${gave}`);
     }
   }
 
   private copyOpp(n: number, what: Opp[], from: string) {
+    if (!this.table.solo) {
+      for (let i = 0; i < n; i++) {
+        const t = this.theftTargets(what, "permanent")[0];
+        if (!t) { this.say(`  ${from}: nothing to copy`); return; }
+        const m = t.card.m;
+        const p: Perm = { uid: ++this.uid + 100000, card: { uid: this.uid, name: m.name, m }, owner: this, tapped: false, sick: true, token: "stolen", power: m.power, toughness: m.toughness };
+        this.bf.push(p);
+        this.ev("copy");
+        this.say(`  ${from}: a token copy of ${m.name} (${this.ctl(t).name})`);
+        this.resolve(m.etb, m.name, 0, p);
+        if (this.isCreature(p)) this.creatureEntered(p);
+      }
+      return;
+    }
     for (let i = 0; i < n; i++) {
       const p = this.oppPiece(what.includes("rock") ? "rock" : "dork");
       this.ev("copy");
@@ -711,7 +857,7 @@ export class Game {
 
   private oppPiece(kind: Opp): Perm {
     const m = kind === "rock" ? OPP_ROCK : OPP_DORK;
-    const p: Perm = { uid: ++this.uid + 100000, card: { uid: this.uid, name: m.name, m }, tapped: false, sick: true, token: "stolen", power: m.power };
+    const p: Perm = { uid: ++this.uid + 100000, card: { uid: this.uid, name: m.name, m }, owner: this, tapped: false, sick: true, token: "stolen", power: m.power, toughness: m.toughness };
     this.bf.push(p);
     if (kind === "dork") this.creatureEntered(p);
     return p;
@@ -719,16 +865,369 @@ export class Game {
 
   /** What we'd hand over in an exchange: a token first (a Treasure for a rock, a creature token for a dork), then
    *  our weakest creature that isn't a commander. Lands aren't offered. */
-  private giveAway(what: Opp[]): { kind: Opp; name: string } | null {
+  private giveAway(what: Opp[], to?: Player): { kind: Opp; name: string } | null {
     const offer = (p: Perm) => !p.asLand && !this.commanderTurn.hasOwnProperty(p.card.name) && !p.borrowed;
     const art = what.includes("rock") ? this.bf.filter((p) => offer(p) && (p.token === "Treasure" || p.token === "Gold" || p.token === "Lander" || (p.card.m.types.includes("Artifact") && !p.card.m.mana && !p.token))) : [];
     const crt = what.includes("dork") ? this.bf.filter((p) => offer(p) && this.isCreature(p) && p.token !== "stolen").sort((a, b) => Number(!!b.token) - Number(!!a.token) || this.powerOf(a) - this.powerOf(b)) : [];
     const pick = art[0] ? { p: art[0], kind: "rock" as Opp } : crt[0] ? { p: crt[0], kind: "dork" as Opp } : null;
     if (!pick) return null;
+    if (to) { this.moveTo(pick.p, to); pick.p.sick = true; return { kind: pick.kind, name: pick.p.card.name }; }
     this.bf = this.bf.filter((q) => q !== pick.p);
     for (const q of this.bf) if (q.attachedTo === pick.p.uid) q.attachedTo = undefined;
     if (!pick.p.token) this.given.push(pick.p.card);
     return { kind: pick.kind, name: pick.p.card.name };
+  }
+
+  // ---------- the table ----------
+  /** The other players still in the game. */
+  get opps(): Player[] { return this.table.players.filter((q) => q !== this && q.alive); }
+  isCommander(p: Perm): boolean { return !p.token && !p.asLand && Object.prototype.hasOwnProperty.call(p.owner.commanderTurn, p.card.name); }
+  private creatures(): Perm[] { return this.bf.filter((p) => this.isCreature(p)); }
+  private attacksNextTurn(p: Perm): boolean { return this.isCreature(p) && p.card.m.canAttack && this.powerOf(p) > 0 && !p.card.m.mana; }
+
+  /** How much a permanent matters, to whoever has to deal with it. */
+  permValue(p: Perm): number {
+    const m = p.card.m;
+    if (p.asLand) return 0.5;
+    let v = 0;
+    if (this.isCreature(p)) {
+      v += this.powerOf(p) * (this.has(p, "Double Strike") ? 2 : 1) + this.toughnessOf(p) * 0.4;
+      if (this.kw(p, "Flying") || this.kw(p, "Trample") || this.kw(p, "Menace")) v += this.powerOf(p) * 0.5;
+      if (this.kw(p, "Deathtouch") || this.kw(p, "First Strike")) v += 1;
+      if (this.kw(p, "Lifelink")) v += 0.5;
+    }
+    const tags = p.token ? [] : this.tagCache(m);
+    v += tags.filter((t) => t !== "mana").length * 2;
+    if (m.mana) v += 1.5 + (m.mana.out.length - 1);
+    if (m.noPermanents || m.copyPrepared || m.taxOpp || m.tableTriggers?.length) v += 3;
+    if (this.isCommander(p)) v += 4;
+    if (!p.token) v += m.mv * 0.3;
+    else if (p.token === "Treasure" || p.token === "Gold") v = 0.5;
+    return v;
+  }
+
+  /** How dangerous another player looks from this seat: board, mana lead, engine pieces, commander, grudges. */
+  threat(q: Player): number {
+    const power = q.creatures().filter((p) => q.attacksNextTurn(p)).reduce((n, p) => n + q.powerOf(p), 0);
+    const mana = potential(q.everythingUntapped());
+    const avg = this.table.players.filter((x) => x.alive).reduce((n, x) => n + potential(x.everythingUntapped()), 0) / Math.max(1, this.table.players.filter((x) => x.alive).length);
+    const engines = q.bf.filter((p) => !p.asLand && !q.isCreature(p) && !p.token && q.tagCache(p.card.m).some((t) => t !== "mana")).length;
+    const cmd = q.bf.some((p) => q.isCommander(p)) ? 3 : 0;
+    return Math.max(0.5, power + 0.5 * (mana - avg) + 1.5 * engines + cmd + 0.5 * (this.taken[q.name] ?? 0) / Math.max(1, this.table.turn));
+  }
+  /** Weight for a target owned by q: the more dangerous q is, the more its permanents are worth answering. */
+  private ownerWeight(q: Player): number {
+    const all = this.opps.map((x) => this.threat(x));
+    return 0.6 + 0.4 * (this.threat(q) / Math.max(...all, 0.5));
+  }
+
+  private matches(p: Perm, t: TargetSpec): boolean {
+    const m = p.card.m;
+    const types = p.asLand ? ["Land"] : this.isCreature(p) ? [...new Set([...m.types, "Creature"])] : m.types;
+    if (t.permanents === false) return false;
+    if (!t.types.includes("Permanent") && !t.types.some((x) => types.includes(x))) return false;
+    if (t.types.includes("Permanent") && types.includes("Land") && t.not?.includes("Land")) return false;
+    for (const n of t.not ?? []) {
+      const color = ({ White: "W", Blue: "U", Black: "B", Red: "R", Green: "G" } as Record<string, Color>)[n];
+      if (color ? m.colors.includes(color) : types.includes(n)) return false;
+    }
+    return !this.kw(p, "Hexproof") && !this.kw(p, "Shroud");
+  }
+
+  /** The best thing for a removal effect to hit: an opponent's permanent, or (damage) a player's face. */
+  private bestTarget(e: Extract<Effect, { k: "removal" }>): { perm?: Perm; player?: Player; value: number } | null {
+    let best: { perm?: Perm; player?: Player; value: number } | null = null;
+    const n = e.n == null ? 0 : this.amount(e.n, "removal");
+    for (const q of this.opps) {
+      const w = this.ownerWeight(q);
+      for (const p of q.bf) {
+        if (!this.matches(p, e.target)) continue;
+        if ((e.how === "destroy" || e.how === "damage") && this.kw(p, "Indestructible")) continue;
+        if (e.how === "damage" && (!this.isCreature(p) || n < this.toughnessOf(p) - (p.damage ?? 0))) continue;
+        let v = this.permValue(p) * w;
+        if (e.how === "bounce") v *= p.token ? 1 : 0.4;
+        if (e.token) v -= 3;
+        if (!best || v > best.value) best = { perm: p, value: v };
+      }
+      if (e.target.players && e.how === "damage") {
+        const v = q.life <= n ? 100 : this.policy.burnFace ? n * (0.5 + this.policy.lowLife * (40 - q.life) / 40) : -1;
+        if (v > 0 && (!best || v > best.value)) best = { player: q, value: v };
+      }
+    }
+    return best;
+  }
+
+  /** How good a board wipe is for us right now: what it takes from the others minus what it takes from us. */
+  private wipeValue(e: Extract<Effect, { k: "wipe" }>, x?: number): number {
+    let v = 0;
+    for (const q of this.table.players) {
+      if (!q.alive) continue;
+      for (const p of q.bf) {
+        if (!this.wipeHits(p, e, x)) continue;
+        v += q === this ? -1.3 * this.permValue(p) : this.permValue(p) * this.ownerWeight(q);
+      }
+    }
+    // Facing lethal next round: a wipe is worth a lot more.
+    if (this.opps.some((q) => q.swingAt(this, this.creatures()) >= this.life)) v += 10;
+    return v;
+  }
+  private wipeHits(p: Perm, e: Extract<Effect, { k: "wipe" }>, x?: number): boolean {
+    if (p.asLand) return false;
+    if (e.types.includes("Creature") && !this.isCreature(p)) return false;
+    if (e.how === "shrink") return this.toughnessOf(p) <= (x ?? 0);
+    if (e.how === "damage") return this.toughnessOf(p) <= this.amount(e.n ?? 0, "wipe") && !this.kw(p, "Indestructible");
+    return e.how === "bounce" || !this.kw(p, "Indestructible");
+  }
+  /** Toxic Deluge's X: the size that does the most for the life it costs (keeping at least 10). */
+  private shrinkX(e: Extract<Effect, { k: "wipe" }>): number {
+    let best = { x: 0, v: -Infinity };
+    for (let x = 1; x <= Math.min(this.life - 10, 15); x++) {
+      const v = this.wipeValue(e, x) - x * 0.3;
+      if (v > best.v) best = { x, v };
+    }
+    return best.x;
+  }
+
+  /** What an interaction card is worth now, above the seat's threshold (negative: not worth casting). */
+  interactionScore(m: Model): number {
+    let best = -Infinity;
+    for (const e of [...m.spell, ...m.etb]) {
+      if (e.k === "removal") { const t = this.bestTarget(e); best = Math.max(best, t ? t.value - this.policy.removalMin : -1); }
+      else if (e.k === "wipe") best = Math.max(best, (e.how === "shrink" ? this.wipeValue(e, this.shrinkX(e)) : this.wipeValue(e)) - this.policy.wipeAt);
+      else if (e.k === "drain" || (e.k === "faceDamage" && e.who === "each")) best = Math.max(best, this.amount(e.n, m.name) * this.opps.length - 1);
+    }
+    return best;
+  }
+
+  /** The biggest attack q could make at `target` next turn, after `blockers` each stop one attacker. */
+  swingAt(target: Player, blockers: Perm[]): number {
+    const atk = this.creatures().filter((p) => this.attacksNextTurn(p)).map((p) => ({ p, dmg: this.powerOf(p) * (this.has(p, "Double Strike") ? 2 : 1) })).sort((a, b) => b.dmg - a.dmg);
+    const free = [...blockers];
+    let total = 0;
+    for (const a of atk) {
+      const i = free.findIndex((b) => target.canBlock(b, a.p));
+      if (i >= 0 && !this.kw(a.p, "Trample")) { free.splice(i, 1); continue; }
+      total += a.dmg;
+    }
+    return total;
+  }
+
+  /** What q's creatures would do to us next turn if they all attacked us, after the blocks we'd make with `blockers`. */
+  private incoming(q: Player, blockers: Perm[]): number {
+    const atk = q.creatures().filter((p) => q.attacksNextTurn(p));
+    if (!atk.length) return 0;
+    const plan = this.planBlocks(atk, q, blockers);
+    return atk.reduce((n, a) => n + q.fight(a, plan.get(a) ?? [], false).through, 0);
+  }
+
+  canBlock(b: Perm, a: Perm): boolean {
+    if (this.kw(a, "Flying") && !this.kw(b, "Flying") && !this.kw(b, "Reach")) return false;
+    return !this.kw(a, "Menace");
+  }
+
+  /** Permanents of other players that theft could take: "rock" an artifact, "dork" a creature. */
+  private theftTargets(what: Opp[], until: "eot" | "permanent"): Perm[] {
+    const out: { p: Perm; v: number }[] = [];
+    for (const q of this.opps) for (const p of q.bf) {
+      if (p.asLand || this.kw(p, "Hexproof") || this.kw(p, "Shroud")) continue;
+      const art = p.card.m.types.includes("Artifact") || p.token === "Treasure" || p.token === "Gold";
+      const crt = q.isCreature(p);
+      if (!((what.includes("rock") && art) || (what.includes("dork") && crt))) continue;
+      const mana = p.card.m.mana ? 3 + p.card.m.mana.out.length : 0;
+      const v = until === "eot" ? q.powerOf(p) * 2 + mana : mana + q.permValue(p);
+      out.push({ p, v: v * this.ownerWeight(q) });
+    }
+    return out.sort((a, b) => b.v - a.v).map((x) => x.p);
+  }
+
+  /** Move a permanent to another player's battlefield (theft, exchange, a borrowed creature going home). */
+  private moveTo(p: Perm, to: Player) {
+    const from = this.ctl(p);
+    from.bf = from.bf.filter((q) => q !== p);
+    for (const q of from.bf) if (q.attachedTo === p.uid) q.attachedTo = undefined;
+    p.attachedTo = undefined;
+    to.bf.push(p);
+  }
+
+  private stealAtTable(n: number, what: Opp[], until: "eot" | "permanent", give: boolean, from: string, all = false) {
+    for (let i = 0; i < n; i++) {
+      const p = this.theftTargets(what, until)[0];
+      if (!p) { if (!all || !i) this.say(`  ${from}: nothing to ${until === "eot" ? "borrow" : "steal"}`); return; }
+      const victim = this.ctl(p);
+      let gave = "";
+      if (give) {
+        const g = this.giveAway(what, victim);
+        if (!g) { this.say(`  ${from}: nothing of ours to exchange`); return; }
+        gave = `, giving ${g.name}`;
+      }
+      this.moveTo(p, this);
+      p.sick = true;
+      if (until === "eot") { p.borrowed = victim; p.sick = false; p.tapped = false; }
+      this.ev(until === "eot" ? "borrow" : "steal");
+      this.say(`  ${from}: ${until === "eot" ? "borrows" : "steals"} ${p.card.name} from ${victim.name}${until === "eot" ? " until end of turn" : ""}${gave}`);
+      victim.noteHurt(p.card.name, this, until === "eot" ? "borrowed" : "stolen");
+      if (this.isCreature(p)) this.creatureEntered(p);
+    }
+  }
+
+  /** Something the table did to us, for the report. */
+  noteHurt(what: string, by: Player, how: string) {
+    if (this.seat === 0 && by !== this) this.hurt.push({ turn: this.table.turn, what, by: by.name, how });
+  }
+
+  /** Life lost to another player (or to ourselves: by === this). */
+  loseLife(n: number, by: Player, how: string) {
+    if (n <= 0 || !this.alive) return;
+    this.life -= n;
+    if (by !== this) {
+      this.lastHit = { by: by.name, how };
+      this.taken[by.name] = (this.taken[by.name] ?? 0) + n;
+      by.dealt[this.name] = (by.dealt[this.name] ?? 0) + n;
+      if (how === "combat" || how === "burn") this.table.emit("damaged", by, { victim: this });
+    }
+  }
+
+  /** A permanent leaves the battlefield: destroyed, exiled, bounced or sacrificed. Its card goes to its owner
+   *  (a commander to the command zone); dies and leaves triggers happen for its controller. */
+  removePerm(p: Perm, how: "destroy" | "exile" | "bounce" | "damage" | "sacrifice", from: string, by: Player = this, note = true) {
+    const c = this.ctl(p);
+    if (!c.bf.includes(p)) return;
+    c.bf = c.bf.filter((q) => q !== p);
+    for (const q of c.bf) if (q.attachedTo === p.uid) q.attachedTo = undefined;
+    const died = how === "destroy" || how === "damage" || how === "sacrifice";
+    const creature = c.isCreature(p);
+    const verb = { destroy: "destroys", damage: "kills", exile: "exiles", bounce: "returns", sacrifice: "sacrifices" }[how];
+    if (how !== "sacrifice") this.say(`  ${from} ${verb} ${p.card.name}${c !== this ? ` (${c.name})` : ""}`);
+    if (note && p.owner === c) c.noteHurt(p.card.name, by, { destroy: "destroyed", damage: "killed", exile: "exiled", bounce: "bounced", sacrifice: "died" }[how]);
+    if (!p.token) {
+      const o = p.owner;
+      if (c.isCommander(p)) { o.command.push(p.card); this.say(`  ${p.card.name} goes to the command zone`); }
+      else if (how === "exile") o.exile.push(p.card);
+      else if (how === "bounce") o.hand.push(p.card);
+      else { o.graveyard.push(p.card); o.toYard([p.card]); }
+    }
+    if (p.exiled?.length) {
+      for (const x of p.exiled) {
+        x.owner.exile = x.owner.exile.filter((k) => k !== x.card);
+        this.say(`  ${x.card.name} returns (${p.card.name} left)`);
+        x.owner.enter(x.card);
+      }
+    }
+    if (died && !p.token && p.card.m.dies?.length) c.resolve(p.card.m.dies, `${p.card.name} dies`, 0, p);
+    if (!p.token && p.card.m.leaves?.length) c.resolve(p.card.m.leaves, `${p.card.name} leaves`, 0, p);
+    if (died && creature) this.table.emit("dies", c, { m: p.card.m, perm: p });
+  }
+
+  private removal(e: Extract<Effect, { k: "removal" }>, from: string, src?: Perm) {
+    if (this.table.solo) return;
+    const t = this.bestTarget(e);
+    if (!t) { this.say(`  ${from}: nothing to hit`); return; }
+    const n = e.n == null ? 0 : this.amount(e.n, from);
+    if (t.player) {
+      this.say(`  ${from}: ${n} damage to ${t.player.name}`);
+      t.player.loseLife(n, this, "burn");
+      return;
+    }
+    const p = t.perm!;
+    const victim = this.ctl(p);
+    const power = victim.powerOf(p);
+    if (e.how === "exile" && src?.card.m.holdsExiled && !p.token) {
+      // Oblivion Ring: removed into the ring, back when it leaves.
+      this.removePerm(p, "exile", from);
+      (src.exiled ??= []).push({ card: p.card, owner: p.owner });
+    } else this.removePerm(p, e.how, from);
+    if (e.lifeForPower) victim.gainLife(power, `${victim.name} (${p.card.name}'s power)`);
+    if (e.token) {
+      const tk = victim.token("creature", e.token.type, e.token.power, e.token.toughness);
+      victim.say(`  ${victim.name} gets a ${e.token.power}/${e.token.toughness} ${e.token.type} token`);
+      victim.creatureEntered(tk);
+    }
+  }
+
+  private wipe(e: Extract<Effect, { k: "wipe" }>, from: string) {
+    if (this.table.solo) return;
+    let x: number | undefined;
+    if (e.how === "shrink") {
+      x = this.shrinkX(e);
+      this.loseLife(x, this, "life paid");
+      this.say(`  ${from}: X = ${x} (pays ${x} life)`);
+    }
+    const hit = this.table.players.filter((q) => q.alive).flatMap((q) => q.bf.filter((p) => this.wipeHits(p, e, x)));
+    this.say(`  ${from}: ${hit.length} creature${hit.length === 1 ? "" : "s"} ${e.how === "bounce" ? "returned" : "die"}`);
+    for (const p of hit) {
+      if (this.ctl(p).seat === 0 && p.owner.seat === 0 && this.seat !== 0) this.table.players[0].noteHurt(p.card.name, this, "wiped");
+      this.removePerm(p, e.how === "bounce" ? "bounce" : "sacrifice", from, this, false);
+    }
+  }
+
+  /** The cheapest counterspell in hand, as a cost to keep mana up for. */
+  private counterReserve(): Cost | null {
+    const cs = this.hand.filter((c) => c.m.spell.some((e) => e.k === "counter")).map((c) => this.costOf(c)).sort((a, b) => costValue(a) - costValue(b));
+    return cs[0] ?? null;
+  }
+
+  /** What another player's spell is worth stopping, from this seat. */
+  private spellThreat(card: GameCard, caster: Player): number {
+    const m = card.m;
+    let v = m.mv;
+    if (Object.prototype.hasOwnProperty.call(caster.commanderTurn, card.name)) v += 4;
+    if (m.types.includes("Creature")) v += m.power * 0.5;
+    if (m.role === "ramp" || m.role === "draw") v += 1;
+    const w = m.spell.find((e) => e.k === "wipe");
+    if (w && w.k === "wipe") v += this.creatures().reduce((n, p) => n + this.permValue(p), 0) * 0.5;
+    if (m.noPermanents || m.copyPrepared || m.tableTriggers?.length || m.pumps?.length) v += 2;
+    return v * this.ownerWeight(caster);
+  }
+
+  /** Answer another player's spell with a counterspell from hand, if it's worth it and we can pay. */
+  tryCounter(caster: Player, card: GameCard): boolean {
+    const m = card.m;
+    const fits = (what: string) => what === "any" || (what === "creature" ? m.types.includes("Creature") : !m.types.includes("Creature"));
+    const options = this.hand.filter((c) => c.m.spell.some((e) => e.k === "counter" && fits(e.what)))
+      .map((c) => ({ c, cost: this.costOf(c), e: c.m.spell.find((e) => e.k === "counter") as Extract<Effect, { k: "counter" }> }))
+      .sort((a, b) => costValue(a.cost) - costValue(b.cost));
+    if (!options.length) return false;
+    if (this.spellThreat(card, caster) < this.policy.counterMin) return false;
+    for (const o of options) {
+      const p = pay(this.sources(), o.cost, false);
+      if (!p) continue;
+      // "Unless its controller pays": they pay when they can, so that one isn't worth casting then.
+      if (o.e.unless && pay(caster.sources(), { generic: o.e.unless, pips: [], x: 0 })) continue;
+      this.spend(p, o.cost);
+      this.hand = this.hand.filter((c) => c !== o.c);
+      this.graveyard.push(o.c);
+      this.say(`  ${o.c.name} counters ${card.name}${caster.seat === 0 ? "" : ` (${caster.name})`}`);
+      caster.noteHurt(card.name, this, "countered");
+      this.ev("countered");
+      this.resolve(o.c.m.spell.filter((e) => e.k !== "counter"), o.c.name);
+      return true;
+    }
+    return false;
+  }
+
+  /** Our triggers on what someone at the table did. */
+  fireTableTriggers(on: string, actor: Player, data: { m?: Model; perm?: Perm; land?: boolean; victim?: Player }) {
+    if (this.emitDepth > 4) return;
+    this.emitDepth++;
+    for (const p of [...this.bf]) {
+      if (p.token && p.token !== "stolen") continue;
+      for (const t of p.card.m.tableTriggers ?? []) {
+        if (t.on !== on) continue;
+        if (t.who === "you" ? actor !== this : t.who === "opponent" ? actor === this : false) continue;
+        if (on === "damaged" && data.victim !== this) continue;
+        if (on === "attacked" && data.victim !== this) continue;
+        const m = data.m;
+        if (t.types?.length && m && !t.types.some((x) => (x === "Land" ? !!data.land || !!m.land : m.types.includes(x) || m.subtypes.includes(x)))) continue;
+        if (t.other && data.perm === p) continue;
+        if (t.nontoken && data.perm?.token) continue;
+        if (t.unless) {
+          const pm = actor !== this ? pay(actor.sources(), t.unless) : null;
+          if (pm) { actor.spend(pm, t.unless); this.say(`  ${actor.name} pays ${costText(t.unless)} for ${p.card.name}`); continue; }
+        }
+        this.resolve(t.effects, `${p.card.name} (${on === "cast" ? `${actor.name} cast a spell` : on === "dies" ? "a creature died" : on === "draw" ? `${actor.name} drew` : on})`, 0, p);
+      }
+    }
+    this.emitDepth--;
   }
 
   /** An exchange needs something of ours to give. */
@@ -756,20 +1255,39 @@ export class Game {
           const n = this.amount(e.n, from);
           for (let i = 0; i < n; i++) {
             const m: Model = { ...blankModel(e.name, { cost: 0, out: e.out }), types: ["Artifact"] };
-            this.bf.push({ uid: ++this.uid + 100000, card: { uid: this.uid, name: e.name, m }, tapped: false, sick: true, token: "rock", power: 0 });
+            this.bf.push({ uid: ++this.uid + 100000, card: { uid: this.uid, name: e.name, m }, owner: this, tapped: false, sick: true, token: "rock", power: 0, toughness: 0 });
           }
           this.say(`  ${from}: ${n} ${e.name} token${n > 1 ? "s" : ""}`);
           break;
         }
         case "wipeAt20": {
           if (!src || this.powerOf(src) !== 20) break;
+          if (!this.table.solo) {
+            const all = this.table.players.filter((q) => q.alive).flatMap((q) => q.bf.filter((p) => p !== src && q.isCreature(p) && !q.kw(p, "Indestructible")));
+            this.say(`  ${from}: power is exactly 20, so all other creatures are destroyed (${all.length})`);
+            for (const p of all) this.removePerm(p, "sacrifice", from, this, false);
+            break;
+          }
           const others = this.bf.filter((p) => p !== src && this.isCreature(p));
           this.bf = this.bf.filter((p) => !others.includes(p));
           for (const p of others) if (!p.token) this.graveyard.push(p.card);
           this.say(`  ${from}: power is exactly 20, so all other creatures are destroyed (${others.length})`);
           break;
         }
-        case "steal": this.steal(e.n, e.what, e.until, !!e.give, from); break;
+        case "removal": this.removal(e, from, src); break;
+        case "wipe": this.wipe(e, from); break;
+        case "counter": break; // only as an answer (tryCounter)
+        case "drain":
+        case "faceDamage": {
+          if (this.table.solo) break;
+          const n = this.amount(e.n, from);
+          const who = e.k === "faceDamage" && e.who === "defender" ? (this.combatTarget ? [this.combatTarget] : []) : this.opps;
+          if (!who.length || !n) break;
+          for (const q of who) q.loseLife(n, this, e.k === "drain" ? "drain" : "burn");
+          this.say(`  ${from}: ${who.length > 1 ? "each opponent loses" : `${who[0].name} loses`} ${n} life`);
+          break;
+        }
+        case "steal": this.steal(e.all && !this.table.solo ? 99 : e.n, e.what, e.until, !!e.give, from, !!e.all); break;
         case "copyOpp": this.copyOpp(e.n, e.what, from); break;
         case "fetch": this.fetch(e.n, e.filter, e.dest, e.tapped, from); break;
         case "tutor": this.tutor(e.filter, e.dest, x, from); break;
@@ -785,6 +1303,7 @@ export class Game {
             const t = this.token("creature", e.type, e.power, e.toughness);
             t.tapped = !!e.tapped;
             this.ev("tokens");
+            if (e.attacking && this.combatAttackers) this.combatAttackers.push(t);
             this.creatureEntered(t);
           }
           this.say(`  ${from}: ${n} ${e.power}/${e.toughness} ${e.type} token${n > 1 ? "s" : ""}`);
@@ -872,7 +1391,7 @@ export class Game {
 
   private token(kind: "Treasure" | "Gold" | "Lander" | "creature", type = "", power = 0, toughness = 0): Perm {
     const m = kind === "Treasure" ? TREASURE : kind === "Gold" ? GOLD : kind === "Lander" ? LANDER : { ...blankModel(`${type} token`, null), types: ["Creature"], subtypes: [type], power, toughness };
-    const p: Perm = { uid: ++this.uid + 100000, card: { uid: this.uid, name: m.name, m }, tapped: false, sick: true, token: kind, power };
+    const p: Perm = { uid: ++this.uid + 100000, card: { uid: this.uid, name: m.name, m }, owner: this, tapped: false, sick: true, token: kind, power, toughness };
     this.bf.push(p);
     return p;
   }
@@ -1020,7 +1539,7 @@ export class Game {
       const f = o.land.fetch && !o.land.fetch.cost.generic && !o.land.fetch.cost.pips.length ? o.land.fetch : null;
       const found = f ? this.library.filter((c) => this.matchesLand(c, f.filter)).sort((a, b) => this.landScore(b.m.land!) - this.landScore(a.m.land!))[0] : null;
       const src = f ? (found && !f.tapped ? this.landSource(found.m.land!) : null) : this.landSource(o.land, face);
-      const variants: { untapped: boolean; life: number }[] = t === "pay" ? [{ untapped: true, life: (o.land.tapped as { life: number }).life }, { untapped: false, life: 0 }] : [{ untapped: t === "no" && !(f && f.tapped), life: 0 }];
+      const variants: { untapped: boolean; life: number }[] = t === "pay" && (this.table.solo || this.life > (o.land.tapped as { life: number }).life + 2) ? [{ untapped: true, life: (o.land.tapped as { life: number }).life }, { untapped: false, life: 0 }] : [{ untapped: t === "no" && !(f && f.tapped), life: 0 }];
       return variants.map((v) => {
         const gain = (v.untapped && src ? this.spendEstimate(src) : base) - base;
         return { ...o, ...v, face, gain, score: gain * 10 + this.landScore(o.land) - v.life * 0.5 + (v.untapped ? 0 : 1.5) + (o.from !== "hand" ? 3 : 0) - (o.mdfc ? 6 : 0) };
@@ -1048,16 +1567,18 @@ export class Game {
   }
 
   private putLand(card: GameCard, land: LandModel, tapped: boolean, fetched = false, face?: Color[]) {
-    const p: Perm = { uid: card.uid, card, tapped, sick: false, power: 0, asLand: land, chosen: face ?? this.pathwayFace(land) };
+    const p: Perm = { uid: card.uid, card, owner: this, tapped, sick: false, power: 0, toughness: 0, asLand: land, chosen: face ?? this.pathwayFace(land) };
     if (fetched) p.tapped = tapped;
     this.bf.push(p);
     this.ev("lands");
     if (card.m.land === land && card.m.etb.length) this.resolve(card.m.etb, card.name, 0, p);
     this.landfall(p);
+    if (!this.table.solo) this.table.emit("enters", this, { m: card.m, perm: p, land: true });
     if (land.bounce) this.resolve([{ k: "bounceLand" }], card.name);
     // Fetch lands: crack now (thins the deck, triggers landfall again).
     const f = land.fetch;
-    if (f && (f.onEnter || (!f.cost.generic && !f.cost.pips.length))) this.crack(p);
+    // (At a table, not with the life it would cost us the game.)
+    if (f && (f.onEnter || (!f.cost.generic && !f.cost.pips.length)) && (this.table.solo || this.life > f.life + 2)) this.crack(p);
   }
 
   /** Cards just put into our graveyard: land cards among them trigger The Gitrog Monster. */
@@ -1155,7 +1676,12 @@ export class Game {
       if (this.landsPlayed < 1 + this.statics().extraLands && this.playLand()) continue;
       if (label === "main 1" && this.activate(false, true)) continue;
       const s = this.chooseSpell("main");
-      if (s) { this.cast(s.card, s.fromCommand, s.cost, s.x, s.others); continue; }
+      if (s) {
+        this.cast(s.card, s.fromCommand, s.cost, s.x, s.others);
+        this.table.sweep("spell");
+        if (!this.alive || this.table.over) break;
+        continue;
+      }
       if (label === "main 1" && this.equip()) continue;
       if (label === "main 2" && this.activate(false)) continue;
       break;
@@ -1163,7 +1689,205 @@ export class Game {
     this.pool = [];
   }
 
+  /** One attacker against its blockers: who dies and how much gets through to the player. With `apply`,
+   *  damage is marked, life lost and lifelink gained; otherwise it's a forecast for planning. */
+  private fight(a: Perm, blockers: Perm[], apply: boolean): { aDies: boolean; bDie: Perm[]; through: number } {
+    const atk = this.ctl(a);
+    const marks = new Map<Perm, number>([[a, a.damage ?? 0], ...blockers.map((b) => [b, b.damage ?? 0] as [Perm, number])]);
+    const touched = new Set<Perm>();
+    const dead = new Set<Perm>();
+    const tough = (p: Perm) => this.toughnessOf(p);
+    const isDead = (p: Perm) => !this.kw(p, "Indestructible") && (marks.get(p)! >= tough(p) || touched.has(p));
+    const gains = new Map<Perm, number>();
+    let through = 0;
+    const strikes = (p: Perm, step: 1 | 2) => (step === 1 ? this.kw(p, "First Strike") || this.has(p, "Double Strike") : !this.kw(p, "First Strike") || this.has(p, "Double Strike"));
+    for (const step of [1, 2] as const) {
+      if (!dead.has(a) && strikes(a, step)) {
+        let left = this.powerOf(a);
+        const dt = this.kw(a, "Deathtouch");
+        const alive = blockers.filter((b) => !dead.has(b));
+        let dealt = 0;
+        if (!blockers.length) { through += left; dealt += left; left = 0; }
+        for (const b of alive) {
+          if (left <= 0) break;
+          const need = dt ? 1 : Math.max(0, tough(b) - marks.get(b)!);
+          const give = Math.min(left, need);
+          marks.set(b, marks.get(b)! + give);
+          if (dt && give > 0) touched.add(b);
+          left -= give;
+          dealt += give;
+        }
+        if (left > 0 && blockers.length) {
+          if (this.kw(a, "Trample")) through += left;
+          else if (alive[0]) marks.set(alive[0], marks.get(alive[0])! + left);
+          dealt += left;
+        }
+        if (this.has(a, "Lifelink")) gains.set(a, (gains.get(a) ?? 0) + dealt);
+      }
+      for (const b of blockers) {
+        if (dead.has(b) || !strikes(b, step)) continue;
+        const d = this.powerOf(b);
+        marks.set(a, marks.get(a)! + d);
+        if (d > 0 && this.kw(b, "Deathtouch")) touched.add(a);
+        if (d > 0 && this.has(b, "Lifelink")) gains.set(b, (gains.get(b) ?? 0) + d);
+      }
+      for (const p of [a, ...blockers]) if (isDead(p)) dead.add(p);
+    }
+    if (apply) {
+      for (const [p, d] of marks) p.damage = d;
+      for (const p of touched) p.deathtouched = true;
+      for (const [p, n] of gains) if (n > 0) this.ctl(p).gainLife(n, `${p.card.name} (lifelink)`);
+      void atk;
+    }
+    return { aDies: dead.has(a), bDie: blockers.filter((b) => dead.has(b)), through };
+  }
+
+  /** How this player blocks `attackers` (controlled by `atk`): free blocks first, then trades the seat's policy
+   *  allows, then chump blocks while the rest would be lethal. */
+  planBlocks(attackers: Perm[], atk: Player, blockers?: Perm[]): Map<Perm, Perm[]> {
+    const plan = new Map<Perm, Perm[]>();
+    const free = blockers ? [...blockers] : this.creatures().filter((p) => !p.tapped);
+    const dmg = (a: Perm) => atk.powerOf(a) * (atk.has(a, "Double Strike") ? 2 : 1);
+    const order = [...attackers].sort((x, y) => atk.permValue(y) - atk.permValue(x));
+    const take = (a: Perm, b: Perm) => { plan.set(a, [b]); free.splice(free.indexOf(b), 1); };
+    const options = (a: Perm) => free.filter((b) => this.canBlock(b, a));
+    // Free blocks: the blocker lives (and kills the attacker, or at least stops it).
+    for (const kills of [true, false]) {
+      for (const a of order) {
+        if (plan.has(a)) continue;
+        const ok = options(a).map((b) => ({ b, r: atk.fight(a, [b], false) })).filter((x) => !x.r.bDie.length && (!kills || x.r.aDies))
+          .sort((x, y) => this.permValue(x.b) - this.permValue(y.b));
+        if (ok[0]) take(a, ok[0].b);
+      }
+    }
+    // Trades: both die, and ours is worth no more than theirs.
+    if (this.policy.blocks === "trade") {
+      for (const a of order) {
+        if (plan.has(a)) continue;
+        const ok = options(a).map((b) => ({ b, r: atk.fight(a, [b], false) })).filter((x) => x.r.aDies && this.permValue(x.b) <= atk.permValue(a))
+          .sort((x, y) => this.permValue(x.b) - this.permValue(y.b));
+        if (ok[0]) take(a, ok[0].b);
+      }
+    }
+    // Chump blocks while what's unblocked would kill us (life, or 21 commander damage).
+    const lethal = () => {
+      const open = attackers.filter((a) => !plan.has(a));
+      if (open.reduce((n, a) => n + dmg(a), 0) >= this.life) return true;
+      return open.some((a) => atk.isCommander(a) && (this.commanderDamage.get(`${a.owner.seat}:${a.card.name}`) ?? 0) + dmg(a) >= 21);
+    };
+    while (lethal()) {
+      const a = attackers.filter((x) => !plan.has(x) && options(x).length).sort((x, y) => dmg(y) - dmg(x))[0];
+      if (!a) break;
+      const b = options(a).sort((x, y) => this.permValue(x) - this.permValue(y))[0];
+      take(a, b);
+    }
+    return plan;
+  }
+
+  /** Combat at a table: hold back what's needed against the biggest attack coming back, pick the player to
+   *  attack (a kill if there is one; otherwise damage, threat and low life by the seat's weights), leave out
+   *  attackers that would die for nothing, then blocks and damage. */
+  private tableCombat() {
+    const opps = this.opps;
+    if (!opps.length) return;
+    const ready = this.bf.filter((p) => this.isCreature(p) && !p.tapped && (!p.sick || this.has(p, "Haste")) && p.card.m.canAttack && this.powerOf(p) > 0 && !p.card.m.mana);
+    if (!ready.length) return;
+    const vigil = (p: Perm) => this.kw(p, "Vigilance");
+    let attackers = [...ready];
+    const home = this.creatures().filter((p) => !p.tapped && !ready.includes(p));
+    const plan = (q: Player, atk: Perm[]) => {
+      const blocks = q.planBlocks(atk, this);
+      let through = 0, lost = 0, killed = 0, cmd = 0;
+      for (const a of atk) {
+        const r = this.fight(a, blocks.get(a) ?? [], false);
+        through += r.through;
+        if (r.aDies) lost += this.permValue(a);
+        for (const b of r.bDie) killed += q.permValue(b);
+        if (this.isCommander(a) && !(blocks.get(a)?.length)) cmd = Math.max(cmd, (q.commanderDamage.get(`${this.seat}:${a.card.name}`) ?? 0) + r.through);
+      }
+      const lethal = through >= q.life || cmd >= 21;
+      return { blocks, through, lost, killed, lethal };
+    };
+    let best: { q: Player; score: number; atk: Perm[]; lethal: boolean } | null = null;
+    // A kill with everything: take it when the others can't kill us back next turn.
+    for (const q of opps) {
+      if (!plan(q, ready).lethal) continue;
+      const back = Math.max(0, ...opps.filter((x) => x !== q).map((x) => x.swingAt(this, [...home, ...ready.filter(vigil)])));
+      if (back < this.life) { best = { q, score: 1000, atk: ready, lethal: true }; break; }
+    }
+    if (!best) {
+      // Hold back a creature only when the blocks we'd really make with it cut what the biggest attack coming
+      // back would do to us below the risk we take.
+      const risk = Math.max(1, this.life * (1 - this.policy.keepBack));
+      const danger = (blockers: Perm[]) => Math.max(0, ...opps.map((q) => this.incoming(q, blockers)));
+      let now = danger([...home, ...attackers.filter(vigil)]);
+      while (now >= risk) {
+        const opts = attackers.filter((p) => !vigil(p)).map((p) => ({ p, d: danger([...home, p, ...attackers.filter(vigil)]) })).sort((x, y) => x.d - y.d);
+        if (!opts.length || opts[0].d >= now) break;
+        attackers = attackers.filter((p) => p !== opts[0].p);
+        home.push(opts[0].p);
+        now = opts[0].d;
+      }
+      if (!attackers.length) { this.say(`No attack: holding back ${summarize(home.map((p) => p.card.name))}`); return; }
+      for (const q of opps) {
+        let atk = attackers;
+        let r = plan(q, atk);
+        if (!r.lethal) {
+          // Leave out attackers that would die without taking anything with them.
+          const bad = atk.filter((a) => { const b = r.blocks.get(a); if (!b?.length) return false; const f = this.fight(a, b, false); return f.aDies && !f.bDie.length; });
+          if (bad.length) { atk = atk.filter((a) => !bad.includes(a)); r = plan(q, atk); }
+        }
+        if (!atk.length) continue;
+        const score = r.lethal ? 1000 + (40 - q.life) : r.through + this.policy.threat * this.threat(q) * 0.5 + this.policy.lowLife * (40 - q.life) / 5 + r.killed - r.lost;
+        if (!r.lethal && r.through === 0 && r.killed <= r.lost) continue;
+        if (!best || score > best.score) best = { q, score, atk, lethal: r.lethal };
+      }
+    }
+    if (!best) return;
+    if (best.lethal) for (const p of best.atk) { const i = home.indexOf(p); if (i >= 0) home.splice(i, 1); }
+    const q = best.q;
+    this.combatTarget = q;
+    this.combatAttackers = [...best.atk];
+    for (const p of best.atk) if (!vigil(p)) p.tapped = true;
+    this.say(`Attack ${q.name} (life ${q.life}) with ${summarize(best.atk.map((p) => p.card.name))}${best.lethal ? " — lethal" : ""}${home.length ? `; holding back ${summarize(home.map((p) => p.card.name))}` : ""}`);
+    for (const p of best.atk) if (p.card.m.attack.length) this.resolve(p.card.m.attack, `${p.card.name} attacks`, 0, p);
+    for (const e of [...this.bf]) {
+      const carrier = best.atk.find((a) => a.uid === e.attachedTo);
+      if (e.card.m.equippedAttack?.length && carrier) this.resolve(e.card.m.equippedAttack, `${carrier.card.name} (with ${e.card.name})`);
+    }
+    for (const p of [...this.bf]) if (p.card.m.attackYou.length && !p.token) this.resolve(p.card.m.attackYou, `${p.card.name} (you attack)`);
+    for (const p of [...this.bf]) if (p.card.m.allyAttacks?.length && !p.token) for (let i = 0; i < best.atk.length; i++) this.resolve(p.card.m.allyAttacks, `${p.card.name} (a creature attacks)`, 0, p);
+    this.table.emit("attacked", this, { victim: q });
+    const attackers2 = this.combatAttackers.filter((p) => this.bf.includes(p));
+    this.combatAttackers = undefined;
+    if (!q.alive) { this.combatTarget = undefined; return; }
+    const blocks = q.planBlocks(attackers2, this);
+    const blocked = [...blocks.entries()].map(([a, bs]) => `${bs.map((b) => b.card.name).join(" + ")} blocks ${a.card.name}`);
+    if (blocked.length) this.say(`  ${q.name}: ${blocked.join("; ")}`);
+    let total = 0;
+    let anyHit = false;
+    for (const a of attackers2) {
+      const r = this.fight(a, blocks.get(a) ?? [], true);
+      const dmg = r.through;
+      if (dmg <= 0) continue;
+      total += dmg;
+      anyHit = true;
+      q.loseLife(dmg, this, "combat");
+      if (this.isCommander(a)) {
+        const k = `${this.seat}:${a.card.name}`;
+        q.commanderDamage.set(k, (q.commanderDamage.get(k) ?? 0) + dmg);
+      }
+      if (a.card.m.combatDamage.length) this.resolve(a.card.m.combatDamage, `${a.card.name} hits`, 0, a);
+    }
+    this.damage += total;
+    this.say(`  ${total} damage to ${q.name} (life ${q.life})`);
+    if (anyHit) for (const p of [...this.bf]) if (p.card.m.damageYou.length && !p.token) this.resolve(p.card.m.damageYou, `${p.card.name} (creatures hit)`);
+    this.table.sweep("combat");
+    this.combatTarget = undefined;
+  }
+
   private combat() {
+    if (!this.table.solo) { this.tableCombat(); return; }
     const attackers = this.bf.filter((p) => this.isCreature(p) && !p.tapped && (!p.sick || this.has(p, "Haste")) && p.card.m.canAttack && this.powerOf(p) > 0 && !p.card.m.mana);
     if (!attackers.length) return;
     const dmg = attackers.reduce((n, p) => n + this.powerOf(p) * (this.has(p, "Double Strike") ? 2 : 1), 0);
@@ -1185,7 +1909,8 @@ export class Game {
   private endOfTurn() {
     const back = this.bf.filter((p) => p.borrowed);
     if (back.length) {
-      this.bf = this.bf.filter((p) => !p.borrowed);
+      if (this.table.solo) this.bf = this.bf.filter((p) => !p.borrowed);
+      else for (const p of back) { const to = p.borrowed!.alive ? p.borrowed! : p.owner; p.borrowed = undefined; if (to.alive) this.moveTo(p, to); else this.bf = this.bf.filter((q) => q !== p); }
       this.say(`${summarize(back.map((p) => p.card.name))} ${back.length > 1 ? "go" : "goes"} back to ${back.length > 1 ? "their owners" : "its owner"}`);
     }
     for (const p of [...this.bf]) if (p.card.m.endStep.length && !p.token) this.resolve(p.card.m.endStep, `${p.card.name} (end step)`);
@@ -1202,11 +1927,17 @@ export class Game {
       this.say(`Discard to hand size: ${w.name}`);
       this.toYard([w]);
     }
-    // Opponents' turns: instants and abilities with the mana left untapped.
+    // Alone: the opponents' turns happen here, so instants and abilities use the mana left untapped now.
+    // At a table that happens just before our next turn (instantWindow).
+    if (this.table.solo) this.instantWindow("(on an opponent's turn)");
+  }
+
+  /** Instants and abilities with the mana left untapped, on someone else's turn. */
+  instantWindow(label: string) {
     let guard = 0;
-    while (guard++ < 20) {
+    while (guard++ < 20 && this.alive) {
       const s = this.chooseSpell("eot");
-      if (s) { this.say("(on an opponent's turn)"); this.cast(s.card, s.fromCommand, s.cost, s.x, s.others); continue; }
+      if (s) { this.say(label); this.cast(s.card, s.fromCommand, s.cost, s.x, s.others); this.table.sweep("spell"); continue; }
       if (this.activate(true)) continue;
       break;
     }
@@ -1216,8 +1947,9 @@ export class Game {
   /** Why a card is still in hand: held, can't be cast (Codie), or its cost; for an adventure/omen card, its spell half's. */
   private heldWhy(c: GameCard): string {
     const m = c.m;
-    if (m.alt && (this.statics().noPermanents || m.hold)) return m.alt.hold ?? costText(this.costOf({ uid: c.uid, name: m.alt.name, m: m.alt }));
-    if (m.hold) return m.hold;
+    if (m.alt && (this.statics().noPermanents || this.held(m))) return (this.held(m.alt) ? m.alt.hold : null) ?? costText(this.costOf({ uid: c.uid, name: m.alt.name, m: m.alt }));
+    if (this.held(m)) return m.hold!;
+    if (!this.table.solo && interactive(m) && !m.types.includes("Creature") && pay(this.everythingUntapped(), this.costOf(c))) return "nothing worth hitting";
     if (this.statics().noPermanents && !m.types.includes("Instant") && !m.types.includes("Sorcery")) return "a permanent spell, and Codie is out";
     return costText(this.costOf(c));
   }
@@ -1310,60 +2042,126 @@ export class Game {
   }
 
   // ---------- a whole game ----------
-  play(turns = 6): GameResult {
-    const turnLogs: TurnLog[] = [];
-    const { mulligans, opening, bottomed, why: mulliganWhy } = this.mulligan();
-    const kept = this.hand.map((c) => c.name);
-    let finalHand: { name: string; why: string }[] = [];
-    for (this.turn = 1; this.turn <= turns; this.turn++) {
-      this.log = [];
-      this.spent = 0;
-      this.gained = 0;
-      this.events = {};
-      this.landsPlayed = 0;
-      this.castThisTurn = [];
-      this.creatureEntersCount.clear();
-      const damageBefore = this.damage;
-      for (const p of this.bf) { p.tapped = false; p.sick = false; }
-      for (const p of [...this.bf]) if (p.card.m.upkeep.length && !p.token) this.resolve(p.card.m.upkeep, `${p.card.name} (upkeep)`);
-      // Multiplayer: the first player draws on turn 1 too (CR 103.8).
-      this.draw(1);
-      if (this.statics().fromTop && this.library[0]) this.say(`Top of library (revealed): ${this.library[0].name}`);
-      this.main("main 1");
-      this.combat();
-      this.main("main 2");
-      const allowed = 1 + this.statics().extraLands;
-      const played = this.landsPlayed;
-      if (played < allowed && !this.landOptions().length) this.say(`Missed land drop${allowed > 1 ? "s" : ""} (${played}/${allowed})`);
-      const held = this.hand.filter((c) => !c.m.land && !c.m.backLand).map((c) => ({ name: c.name, why: this.heldWhy(c) }));
-      finalHand = held;
-      const stuck = held.map((h) => `${h.name} (${h.why})`);
-      const cmd = this.command.map((c) => `${c.name} ${costText(this.costOf(c, true))}`);
-      this.endOfTurn();
-      if (stuck.length || cmd.length) this.say(`Not cast: ${[...stuck, ...cmd.map((c) => `${c} in command zone`)].join(", ")}`);
-      this.checkZones();
-      const untapped = this.everythingUntapped();
-      const mana = potential(untapped);
-      const unaffordable = this.unaffordable(untapped, mana);
-      if (unaffordable.length) this.say(`Can't afford with next turn's ${mana} mana: ${unaffordable.map((u) => `${u.name} ${u.cost}${u.why === "colors" ? " (colours)" : ""}`).join(", ")}`);
-      turnLogs.push({
-        turn: this.turn, lines: this.log, lands: this.lands().length, mana, spent: this.spent, gained: this.gained, cast: this.castThisTurn,
-        landPlayed: played, landAllowed: allowed, damage: this.damage - damageBefore, hand: this.hand.length,
-        board: this.snapshot(), unaffordable, events: { ...this.events, spells: this.castThisTurn.length },
-      });
-    }
+  private mull: { mulligans: number; opening: string[]; bottomed: string[]; why: string[] } = { mulligans: 0, opening: [], bottomed: [], why: [] };
+  private kept: string[] = [];
+  private finalHand: { name: string; why: string }[] = [];
+  private damageBefore = 0;
+  private landStats = { played: 0, allowed: 1 };
+
+  /** The opening hand: mulligans for us, the top seven cards for a fixed opponent. */
+  setup() {
+    if (this.fixed) {
+      this.hand = this.library.splice(0, 7);
+      this.mull = { mulligans: 0, opening: this.hand.map((c) => c.name), bottomed: [], why: [] };
+    } else this.mull = this.mulligan();
+    this.kept = this.hand.map((c) => c.name);
+  }
+
+  /** What a turn record counts from: reset as our turn starts (at a table, the round's other turns count too). */
+  resetTurnStats() {
+    this.spent = 0;
+    this.gained = 0;
+    this.events = {};
+    this.damageBefore = this.damage;
+  }
+
+  /** One turn: untap, upkeep, draw, main phase, combat, main phase, end step. */
+  takeTurn(turn: number) {
+    this.turn = turn;
+    this.landsPlayed = 0;
+    this.castThisTurn = [];
+    this.creatureEntersCount.clear();
+    for (const p of this.bf) { p.tapped = false; p.sick = false; }
+    for (const p of [...this.bf]) if (p.card.m.upkeep.length && !p.token) this.resolve(p.card.m.upkeep, `${p.card.name} (upkeep)`);
+    // Multiplayer: the first player draws on turn 1 too (CR 103.8).
+    this.draw(1);
+    this.table.sweep();
+    if (!this.alive) return;
+    if (this.statics().fromTop && this.library[0]) this.say(`Top of library (revealed): ${this.library[0].name}`);
+    this.main("main 1");
+    if (!this.alive) return;
+    this.combat();
+    if (!this.alive) return;
+    this.main("main 2");
+    const allowed = 1 + this.statics().extraLands;
+    const played = this.landsPlayed;
+    this.landStats = { played, allowed };
+    if (played < allowed && !this.landOptions().length) this.say(`Missed land drop${allowed > 1 ? "s" : ""} (${played}/${allowed})`);
+    const held = this.hand.filter((c) => !c.m.land && !c.m.backLand).map((c) => ({ name: c.name, why: this.heldWhy(c) }));
+    this.finalHand = held;
+    const stuck = held.map((h) => `${h.name} (${h.why})`);
+    const cmd = this.command.map((c) => `${c.name} ${costText(this.costOf(c, true))}`);
+    this.endOfTurn();
+    if (stuck.length || cmd.length) this.say(`Not cast: ${[...stuck, ...cmd.map((c) => `${c} in command zone`)].join(", ")}`);
+  }
+
+  /** Our turn's record, taken at the end of our turn. */
+  record(): TurnLog {
+    this.checkZones();
+    const untapped = this.everythingUntapped();
+    const mana = potential(untapped);
+    const unaffordable = this.unaffordable(untapped, mana);
+    if (unaffordable.length) this.say(`Can't afford with next turn's ${mana} mana: ${unaffordable.map((u) => `${u.name} ${u.cost}${u.why === "colors" ? " (colours)" : ""}`).join(", ")}`);
     return {
-      seed: this.seed, mulligans, mulliganWhy, opening, kept, bottomed, turns: turnLogs, commanderTurn: this.commanderTurn,
-      damage: this.damage, life: this.life, unmodelled: this.unmodelled, finalHand, oracleOnly: this.oracleOnly,
+      turn: this.turn, lines: this.table.log, lands: this.lands().length, mana, spent: this.spent, gained: this.gained, cast: this.castThisTurn,
+      landPlayed: this.landStats.played, landAllowed: this.landStats.allowed, damage: this.damage - this.damageBefore, hand: this.hand.length,
+      board: this.snapshot(), unaffordable, events: { ...this.events, spells: this.castThisTurn.length }, life: this.life,
     };
+  }
+
+  /** The end of the round at a table: what happened on the other turns counts toward our record too. */
+  finishRecord(t: TurnLog) {
+    t.spent = this.spent;
+    t.gained = this.gained;
+    t.events = { ...this.events, spells: t.events.spells };
+    t.damage = this.damage - this.damageBefore;
+    t.life = this.life;
+    t.table = this.table.players.slice(1).map((q) => ({
+      name: q.name, life: q.life, alive: q.alive, mana: q.alive ? potential(q.everythingUntapped()) : 0,
+      power: q.alive ? q.creatures().reduce((n, p) => n + q.powerOf(p), 0) : 0,
+    }));
+  }
+
+  /** Creatures that took lethal damage (or deathtouch) die. */
+  sba(by: Player) {
+    for (const p of [...this.bf]) {
+      if (!this.isCreature(p)) continue;
+      const lethal = (p.damage ?? 0) >= this.toughnessOf(p) || p.deathtouched || this.toughnessOf(p) <= 0;
+      if (lethal && !(this.kw(p, "Indestructible") && this.toughnessOf(p) > 0)) by.removePerm(p, "damage", "combat", by);
+    }
+  }
+  /** Damage wears off at the end of each turn. */
+  cleanup() { for (const p of this.bf) { p.damage = 0; p.deathtouched = false; } }
+
+  result(turns: TurnLog[]): GameResult {
+    const out: GameResult = {
+      seed: this.seed, mulligans: this.mull.mulligans, mulliganWhy: this.mull.why, opening: this.mull.opening, kept: this.kept, bottomed: this.mull.bottomed,
+      turns, commanderTurn: this.commanderTurn, damage: this.damage, life: this.life, unmodelled: this.unmodelled, finalHand: this.finalHand, oracleOnly: this.oracleOnly,
+    };
+    if (this.table.solo) return out;
+    const t = this.table;
+    const others = t.players.slice(1);
+    const meOut = t.out.findIndex((o) => o.p === this);
+    const won = this.alive && others.every((q) => !q.alive);
+    const place = won ? 1 : meOut >= 0 ? t.players.length - meOut : 1 + others.filter((q) => q.alive && q.life > this.life).length;
+    out.table = {
+      opponents: others.map((q) => q.name),
+      result: won ? "won" : this.alive ? "unfinished" : "lost",
+      endTurn: t.endTurn ?? turns.length,
+      place,
+      ...(meOut >= 0 ? { died: { turn: t.out[meOut].turn, by: t.out[meOut].by, how: t.out[meOut].how } } : {}),
+      out: t.out.filter((o) => o.p !== this).map((o) => ({ name: o.p.name, turn: o.turn, by: o.by, how: o.how })),
+      hurt: this.hurt, dealt: this.dealt, taken: this.taken,
+    };
+    return out;
   }
 
   /** Spells in hand that these sources can't pay for (an adventure/omen card counts if neither half can be paid). */
   private unaffordable(src: Source[], mana: number): TurnLog["unaffordable"] {
     const out: TurnLog["unaffordable"] = [];
     for (const c of this.hand) {
-      if (c.m.land || c.m.hold) continue;
-      const halves = [c.m, c.m.alt].filter((m): m is Model => !!m && !m.hold)
+      if (c.m.land || this.held(c.m)) continue;
+      const halves = [c.m, c.m.alt].filter((m): m is Model => !!m && !this.held(m))
         .filter((m) => m.types.includes("Instant") || m.types.includes("Sorcery") || !this.statics().noPermanents);
       if (!halves.length) continue;
       const costs = halves.map((m) => {
@@ -1380,7 +2178,7 @@ export class Game {
   /** Nonland permanents we control, for the engine checks. */
   private snapshot(): BoardItem[] {
     return this.bf.filter((p) => !p.asLand).map((p) => ({
-      name: p.card.name, kind: p.token === "stolen" ? "stolen" : p.token ? "token" : "card", subtypes: p.card.m.subtypes,
+      name: p.card.name, kind: p.token === "stolen" || p.owner !== this ? "stolen" : p.token ? "token" : "card", subtypes: p.card.m.subtypes,
       creature: this.isCreature(p), power: this.isCreature(p) ? this.powerOf(p) : 0, tags: this.tagCache(p.card.m),
     }));
   }
@@ -1392,7 +2190,10 @@ export class Game {
 
   /** Every card is in exactly one zone (a guard against the simulator losing or copying cards). */
   private checkZones() {
-    const ids = [...this.library, ...this.hand, ...this.graveyard, ...this.exile, ...this.command, ...this.given, ...this.bf.filter((p) => !p.token).map((p) => p.card)].map((c) => c.uid);
+    if (!this.alive) return;
+    // At a table our cards can be on anyone's battlefield (stolen, exchanged).
+    const bfs = this.table.solo ? this.bf : this.table.players.flatMap((q) => q.bf).filter((p) => p.owner === this);
+    const ids = [...this.library, ...this.hand, ...this.graveyard, ...this.exile, ...this.command, ...this.given, ...bfs.filter((p) => !p.token).map((p) => p.card)].map((c) => c.uid);
     if (new Set(ids).size !== ids.length || ids.length !== this.total) throw new Error(`zones out of step on turn ${this.turn} (seed ${this.seed}): ${ids.length} cards, ${new Set(ids).size} distinct, expected ${this.total}`);
   }
 
@@ -1415,10 +2216,144 @@ function summarize(names: string[]): string {
   return [...n.entries()].map(([k, v]) => (v > 1 ? `${v}x ${k}` : k)).join(", ");
 }
 
+/** The seats of a game and its turn order. Alone (`solo`) it's a goldfish game: one seat, nobody to hit. */
+export class Table {
+  players: Player[] = [];
+  log: string[] = [];
+  turn = 0;
+  over = false;
+  endTurn?: number;
+  active?: Player;
+  out: { p: Player; turn: number; by: string; how: string }[] = [];
+  readonly solo: boolean;
+  constructor(solo: boolean) { this.solo = solo; }
+
+  /** Tell every seat what happened, for their triggers on other players. */
+  emit(on: string, actor: Player, data: { m?: Model; perm?: Perm; land?: boolean; victim?: Player }) {
+    if (this.solo) return;
+    for (const q of this.players) if (q.alive) q.fireTableTriggers(on, actor, data);
+  }
+
+  /** The other seats, in turn order after the caster, get one chance each to counter a spell. */
+  counter(caster: Player, card: GameCard): boolean {
+    const n = this.players.length;
+    for (let i = 1; i < n; i++) {
+      const q = this.players[(caster.seat + i) % n];
+      if (q.alive && q.tryCounter(caster, card)) return true;
+    }
+    return false;
+  }
+
+  /** State checks: creatures with lethal damage die, then players at 0 life, with 21 commander damage, or who
+   *  drew from an empty library are out. */
+  sweep(_why = "") {
+    if (this.solo) return;
+    const by = this.active ?? this.players[0];
+    for (const q of this.players) if (q.alive) q.sba(by);
+    for (const q of this.players) {
+      if (!q.alive) continue;
+      const cmd = [...q.commanderDamage.values()].some((v) => v >= 21);
+      if (q.life > 0 && !q.decked && !cmd) continue;
+      const how = q.decked ? "drew from an empty library" : cmd ? "commander damage" : q.lastHit?.how ?? "life";
+      this.eliminate(q, q.decked ? "" : q.lastHit?.by ?? "", how);
+    }
+  }
+
+  private eliminate(q: Player, by: string, how: string) {
+    q.alive = false;
+    this.out.push({ p: q, turn: this.turn, by, how });
+    this.log.push(`${q.seat === 0 ? "You are" : `${q.name} is`} out (${how}${by ? `, by ${by}` : ""})`);
+    // What it owns leaves the game; what it controlled of other players' goes back to them.
+    for (const r of this.players) if (r !== q) r.bf = r.bf.filter((p) => p.owner !== q);
+    for (const p of q.bf) if (p.owner !== q && p.owner.alive) { p.borrowed = undefined; p.owner.bf.push(p); }
+    q.bf = [];
+    if (!this.players[0].alive || this.players.filter((p) => p.alive).length <= 1) { this.over = true; this.endTurn ??= this.turn; }
+  }
+
+  /** Play up to `turns` rounds. Our record for each round is taken at the end of our turn (the board for the
+   *  engine checks) and finished at the end of the round. Once the game is over, the last board carries on. */
+  play(turns: number): GameResult {
+    const me = this.players[0];
+    for (const p of this.players) p.setup();
+    const logs: TurnLog[] = [];
+    for (this.turn = 1; this.turn <= turns; this.turn++) {
+      this.log = [];
+      if (this.over) {
+        const last = logs[logs.length - 1];
+        logs.push({ ...last, turn: this.turn, lines: [], spent: 0, gained: 0, cast: [], landPlayed: 0, landAllowed: 0, damage: 0, events: {}, unaffordable: [], board: me.alive ? last.board : [], over: true });
+        continue;
+      }
+      me.resetTurnStats();
+      let rec: TurnLog | null = null;
+      let prev = this.players.filter((p) => p.alive).slice(-1)[0];
+      for (const p of this.players) {
+        if (!p.alive || this.over) continue;
+        this.active = p;
+        if (!this.solo && p !== me) {
+          p.instantWindow(`(end of ${prev.seat === 0 ? "your" : `${prev.name}'s`} turn)`);
+          this.sweep();
+          if (this.over) break;
+          this.log.push(`— ${p.name}'s turn (life ${p.life}) —`);
+        }
+        p.takeTurn(this.turn);
+        this.sweep();
+        for (const q of this.players) q.cleanup();
+        if (p === me) rec = me.record();
+        prev = p;
+      }
+      if (!this.solo && me.alive && !this.over) {
+        this.active = me;
+        me.instantWindow(`(end of ${prev.name}'s turn)`);
+        this.sweep();
+      }
+      if (rec) {
+        if (!this.solo) me.finishRecord(rec);
+        logs.push(rec);
+      }
+    }
+    return me.result(logs);
+  }
+}
+
+/** A goldfish game: our deck alone. */
+export class Game {
+  private table = new Table(true);
+  constructor(deck: Deck, cards: Cards, seed: number, scripts: Record<string, string> = {}) {
+    this.table.players.push(new Player(deck, cards, seed, scripts, { table: this.table }));
+  }
+  play(turns = 6): GameResult { return this.table.play(turns); }
+}
+
+/** A fixed opponent as a seat: its library in the spec's order, padded to 99 with its basics. */
+function opponentSeat(o: OpponentSpec, cards: Cards, scripts: Record<string, string>, table: Table, seat: number): Player {
+  const library = [...o.library];
+  const pad = o.pad?.length ? o.pad : ["Wastes"];
+  for (let i = 0; library.length < 99; i++) library.push(pad[i % pad.length]);
+  const deck = { id: o.id ?? o.name, name: o.name, colors: o.colors, status: "complete", commanderNames: [o.commander], commanders: [{ name: o.commander, count: 1 }], categories: [] } as unknown as Deck;
+  // A fixed seed: its own shuffles (fetches, tutors) are the same every game until the game itself differs.
+  return new Player(deck, cards, 7919 * seat, scripts, { table, seat, policy: o.policy, fixed: library });
+}
+
+/** One game at a table: our deck in the first seat, then the fixed opponents in order. */
+export function playTable(deck: Deck, cards: Cards, seed: number, scripts: Record<string, string>, opponents: OpponentSpec[], turns = 12): GameResult {
+  const table = new Table(false);
+  table.players.push(new Player(deck, cards, seed, scripts, { table }));
+  opponents.forEach((o, i) => table.players.push(opponentSeat(o, cards, scripts, table, i + 1)));
+  return table.play(turns);
+}
+
 /** Play `games` goldfish games of a deck, each from its own seed. */
 export function goldfish(deck: Deck, cards: Cards, games = 10, opts: GoldfishOptions = {}): GameResult[] {
   const out: GameResult[] = [];
   const base = opts.seed ?? 1;
   for (let i = 0; i < games; i++) out.push(new Game(deck, cards, base + i, opts.scripts).play(opts.turns ?? 6));
+  return out;
+}
+
+/** Play `games` games at the table with the fixed opponents. */
+export function atTable(deck: Deck, cards: Cards, opponents: OpponentSpec[], games = 10, opts: GoldfishOptions = {}): GameResult[] {
+  const out: GameResult[] = [];
+  const base = opts.seed ?? 1;
+  for (let i = 0; i < games; i++) out.push(playTable(deck, cards, base + i, opts.scripts ?? {}, opponents, opts.turns ?? 12));
   return out;
 }

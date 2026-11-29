@@ -86,12 +86,87 @@ export function unmodelledCards(games: GameResult[]): [string, string[]][] {
   return [...unmodelled.entries()].sort();
 }
 
+/** Games against the fixed opponents, summed up: results, how we died, who we killed, what the table did to us. */
+export interface TableSummary {
+  games: number;
+  opponents: string[];
+  won: number; lost: number; unfinished: number;
+  winTurns: number[]; deathTurns: number[];
+  places: number[]; // games finishing 1st, 2nd, 3rd, 4th
+  deaths: { by: string; how: string; n: number }[];
+  kills: { name: string; byUs: number; byOthers: number; turns: number[] }[];
+  life: { turn: number; values: number[] }[];
+  dealt: Record<string, number[]>; taken: Record<string, number[]>;
+  hurt: { what: string; n: number; how: Record<string, number> }[]; // our cards the table answered, in how many games
+  hurtPerGame: number[];
+}
+
+export function summarizeTable(games: GameResult[]): TableSummary | null {
+  const ts = games.map((g) => g.table).filter((t): t is NonNullable<GameResult["table"]> => !!t);
+  if (!ts.length) return null;
+  const opponents = ts[0].opponents;
+  const deaths = new Map<string, { by: string; how: string; n: number }>();
+  for (const t of ts) if (t.died) { const k = `${t.died.by}|${t.died.how}`; const e = deaths.get(k) ?? { by: t.died.by || "nobody", how: t.died.how, n: 0 }; e.n++; deaths.set(k, e); }
+  const kills = opponents.map((name) => {
+    const outs = ts.map((t) => t.out.find((o) => o.name === name)).filter((o): o is NonNullable<typeof o> => !!o);
+    return { name, byUs: outs.filter((o) => !opponents.includes(o.by) && o.by).length, byOthers: outs.filter((o) => opponents.includes(o.by)).length, turns: outs.map((o) => o.turn) };
+  });
+  const turnsN = games[0].turns.length;
+  const life = [4, 6, 8, 10, 12, 15, 20].filter((t) => t <= turnsN).map((turn) => ({ turn, values: games.map((g) => Math.max(0, g.turns[turn - 1].life)) }));
+  const dealt: Record<string, number[]> = {}, taken: Record<string, number[]> = {};
+  for (const o of opponents) { dealt[o] = ts.map((t) => t.dealt[o] ?? 0); taken[o] = ts.map((t) => t.taken[o] ?? 0); }
+  const hurt = new Map<string, { what: string; n: number; how: Record<string, number> }>();
+  for (const t of ts) {
+    const seen = new Set<string>();
+    for (const h of t.hurt) {
+      if (/token$/.test(h.what) || h.what === "Treasure") continue;
+      const e = hurt.get(h.what) ?? { what: h.what, n: 0, how: {} };
+      if (!seen.has(h.what)) { e.n++; seen.add(h.what); }
+      e.how[h.how] = (e.how[h.how] ?? 0) + 1;
+      hurt.set(h.what, e);
+    }
+  }
+  return {
+    games: ts.length, opponents,
+    won: ts.filter((t) => t.result === "won").length, lost: ts.filter((t) => t.result === "lost").length, unfinished: ts.filter((t) => t.result === "unfinished").length,
+    winTurns: ts.filter((t) => t.result === "won").map((t) => t.endTurn), deathTurns: ts.filter((t) => t.died).map((t) => t.died!.turn),
+    places: [1, 2, 3, 4].map((p) => ts.filter((t) => t.place === p).length),
+    deaths: [...deaths.values()].sort((a, b) => b.n - a.n), kills, life, dealt, taken,
+    hurt: [...hurt.values()].sort((a, b) => b.n - a.n), hurtPerGame: ts.map((t) => t.hurt.filter((h) => !/token$/.test(h.what)).length),
+  };
+}
+
+/** "Against the table" as Markdown. */
+export function tableSection(games: GameResult[], opponents: { name: string; archetype: string; note?: string }[] = []): string[] {
+  const s = summarizeTable(games);
+  if (!s) return [];
+  const n = s.games;
+  const out = ["## Against the table", ""];
+  out.push(`Three fixed opponents, the same cards in the same order every game and the same rules for every choice, so their play changes only when the game does. We sit first. A game is played to turn ${games[0].turns.length}.`, "");
+  for (const o of opponents) out.push(`- **${o.name}** (${o.archetype})${o.note ? `: ${o.note}` : ""}`);
+  if (opponents.length) out.push("");
+  out.push(`- **Won ${share(s.won, n)}**${s.winTurns.length ? ` (median turn ${fmt(median(s.winTurns))}, range ${range(s.winTurns)})` : ""}; lost ${share(s.lost, n)}${s.deathTurns.length ? ` (out on turn ${range(s.deathTurns)})` : ""}${s.unfinished ? `; still going at the end ${share(s.unfinished, n)}` : ""}.`);
+  out.push(`- Finishing place: ${s.places.map((c, i) => `${["1st", "2nd", "3rd", "4th"][i]} ${share(c, n)}`).join(", ")}.`);
+  if (s.deaths.length) out.push(`- How we went out: ${s.deaths.map((d) => `${d.by} by ${d.how} ${share(d.n, s.lost || 1)}`).join(", ")} (share of losses).`);
+  out.push("", "| Opponent | We took them out | Others did | Out on turn | Life we took | Life they took from us |", "|---|---|---|---|---|---|");
+  for (const k of s.kills) out.push(`| ${k.name} | ${share(k.byUs, n)} | ${share(k.byOthers, n)} | ${k.turns.length ? range(k.turns) : "–"} | ${range(s.dealt[k.name])} | ${range(s.taken[k.name])} |`);
+  out.push("", `Our life at the end of the round (0 once out): ${s.life.map((l) => `T${l.turn} ${range(l.values)}`).join(", ")}.`, "");
+  if (s.hurt.length) {
+    out.push("### What the table answered", "", `Our cards removed, stolen or countered, by how many games it happened in (about ${fmt(median(s.hurtPerGame))} a game).`, "");
+    for (const h of s.hurt.filter((x) => x.n >= n * 0.05 || n <= 20).slice(0, 15)) out.push(`- ${h.what}: ${share(h.n, n)} (${Object.entries(h.how).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(", ")})`);
+    out.push("");
+  }
+  return out;
+}
+
 /** The summary covers every game; only the first `logged` games are written out turn by turn. */
-export function deckReport(deck: Deck, games: GameResult[], logged = 10, spec?: EngineSpec): string {
+export function deckReport(deck: Deck, games: GameResult[], logged = 10, spec?: EngineSpec, opponents?: { name: string; archetype: string; note?: string }[]): string {
   const s = summarize(deck, games);
   const out: string[] = [];
-  out.push(`# Goldfish: ${deck.name}`, "");
-  out.push(`${games.length} games, ${s.perTurn.length} turns each, seeds ${games[0]?.seed}–${games[games.length - 1]?.seed}; the first ${Math.min(logged, games.length)} are logged below. No opponents: nothing is blocked, countered or removed.`, "");
+  const table = !!games[0]?.table;
+  out.push(`# ${table ? "At the table" : "Goldfish"}: ${deck.name}`, "");
+  out.push(`${games.length} games, ${s.perTurn.length} turns each, seeds ${games[0]?.seed}–${games[games.length - 1]?.seed}; the first ${Math.min(logged, games.length)} are logged below. ${table ? "Three fixed opponents: blocks, removal, counterspells and board wipes happen. After a game ends, the last board carries on." : "No opponents: nothing is blocked, countered or removed."}`, "");
+  if (table) out.push(...tableSection(games, opponents));
   const oracle = games[0]?.oracleOnly ?? [];
   out.push(oracle.length ? `Cards read from oracle text (no Forge script): ${oracle.join(", ")}.` : "Every card was read from its Forge rules script.", "");
   out.push("## Summary", "");
@@ -126,11 +201,14 @@ export function deckReport(deck: Deck, games: GameResult[], logged = 10, spec?: 
     for (const w of g.mulliganWhy ?? []) out.push(`Mulligan (${w})`, "");
     out.push(`Kept ${g.kept.length}${g.mulligans ? ` after ${g.mulligans} mulligan${g.mulligans > 1 ? "s" : ""}` : ""}: ${g.kept.join(", ")}${g.bottomed.length ? `; bottomed ${g.bottomed.join(", ")}` : ""}`, "");
     for (const t of g.turns) {
-      out.push(`**Turn ${t.turn}** — lands ${t.lands}, mana ${t.mana}, spent ${t.spent}${t.damage ? `, damage ${t.damage}` : ""}${t.gained ? `, gained ${t.gained} life` : ""}, hand ${t.hand}`, "");
+      if (t.over) continue;
+      const tbl = t.table ? ` · ${t.table.map((o) => `${o.name} ${o.alive ? o.life : "out"}`).join(", ")}` : "";
+      out.push(`**Turn ${t.turn}** — lands ${t.lands}, mana ${t.mana}, spent ${t.spent}${t.damage ? `, damage ${t.damage}` : ""}${t.gained ? `, gained ${t.gained} life` : ""}, hand ${t.hand}${t.table ? `, life ${t.life}${tbl}` : ""}`, "");
       for (const l of t.lines) out.push(`- ${l.replace(/^ {2}/, "  ↳ ")}`);
       out.push("");
     }
-    out.push(`Life ${g.life}, damage dealt ${g.damage}.`, "");
+    const r = g.table;
+    out.push(r ? `${r.result === "won" ? `Won on turn ${r.endTurn}` : r.result === "lost" ? `Out on turn ${r.died?.turn} (${r.died?.how}${r.died?.by ? `, ${r.died.by}` : ""}), place ${r.place}` : `Still going after turn ${g.turns.length}, place ${r.place}`}. Life ${g.life}, combat damage dealt ${g.damage}.` : `Life ${g.life}, damage dealt ${g.damage}.`, "");
   });
   return out.join("\n");
 }
@@ -166,6 +244,22 @@ export function engineSection(deck: Deck, games: GameResult[], spec: EngineSpec)
     out.push("");
   }
   return out;
+}
+
+/** The table games' index: results per deck. */
+export function tableIndexReport(rows: { deck: Deck; games: GameResult[]; spec?: EngineSpec }[]): string {
+  const n = rows[0]?.games.length ?? 0;
+  const turns = rows[0]?.games[0]?.turns.length ?? 0;
+  const checked = rows[0]?.games.length ? checkedTurns(rows[0].games) : [];
+  const out = ["# At the table: summary", "", `${n} games per deck against the three fixed opponents (MTG/Goldfish/opponents), to turn ${turns}. *Engine* = the deck's first engine check online at ${checked.map((t) => `T${t}`).join("/")}, under pressure.`, ""];
+  out.push("| Deck | Won | Win turn | Lost | Out on turn | 1st/2nd/3rd/4th | Most often killed by | Engine |", "|---|---|---|---|---|---|---|---|");
+  for (const { deck, games, spec } of rows) {
+    const s = summarizeTable(games);
+    if (!s) continue;
+    const d = s.deaths[0];
+    out.push(`| [${deck.name}](${deck.id}.table.md) | ${share(s.won, s.games)} | ${s.winTurns.length ? fmt(median(s.winTurns)) : "–"} | ${share(s.lost, s.games)} | ${s.deathTurns.length ? fmt(median(s.deathTurns)) : "–"} | ${s.places.map((c) => share(c, s.games)).join(" / ")} | ${d ? `${d.by} (${d.how})` : "–"} | ${spec?.engines[0] ? runEngine(spec.engines[0], deck, games).online.map((x) => share(x, games.length)).join(" / ") : "–"} |`);
+  }
+  return out.join("\n") + "\n";
 }
 
 export function indexReport(rows: { deck: Deck; games: GameResult[]; spec?: EngineSpec }[]): string {

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ANY, parseCost, pay, potential, type ManaAbility, type Source } from "../src/lib/goldfish/mana.ts";
 import { model } from "../src/lib/goldfish/tagger.ts";
 import { forgeModel } from "../src/lib/goldfish/forge.ts";
-import { Game, idle } from "../src/lib/goldfish/engine.ts";
+import { DEFAULT_POLICY, Game, idle, Player, Table, playTable, type OpponentSpec } from "../src/lib/goldfish/engine.ts";
 import type { Card, Cards, Deck } from "../src/lib/types.ts";
 import { measure, runEngine, staleNames, type EngineSpec } from "../src/lib/goldfish/checks.ts";
 import { deckReport, engineSection } from "../src/lib/goldfish/report.ts";
@@ -361,5 +361,130 @@ describe("goldfish prepare", () => {
     const lines = g.turns.flatMap((t) => t.lines);
     expect(lines.some((l) => /Cast Ancestral Recall \(prepared, from Emeritus of Ideation\)/.test(l))).toBe(true);
     expect(lines.some((l) => /Codie, Ravenous Codex copies Ancestral Recall/.test(l))).toBe(true);
+  });
+});
+
+describe("goldfish at a table", () => {
+  const cards: Cards = {
+    Forest: card("Forest", "Basic Land — Forest", "({T}: Add {G}.)", { produced_mana: ["G"], cmc: 0 }),
+    Mountain: card("Mountain", "Basic Land — Mountain", "({T}: Add {R}.)", { produced_mana: ["R"], cmc: 0 }),
+    Island: card("Island", "Basic Land — Island", "({T}: Add {U}.)", { produced_mana: ["U"], cmc: 0 }),
+    "Grizzly Bears": card("Grizzly Bears", "Creature — Bear", "", { mana_cost: "{1}{G}", cmc: 2, power: "2", toughness: "2", colors: ["G"] }),
+    "Craw Wurm": card("Craw Wurm", "Creature — Wurm", "", { mana_cost: "{4}{G}{G}", cmc: 6, power: "6", toughness: "4", colors: ["G"] }),
+    "Raging Goblin": card("Raging Goblin", "Creature — Goblin Berserker", "Haste", { mana_cost: "{R}", cmc: 1, power: "1", toughness: "1", colors: ["R"], keywords: ["Haste"] }),
+    "Glissa Sunslayer": card("Glissa Sunslayer", "Legendary Creature — Phyrexian Zombie Elf", "First strike, deathtouch", { mana_cost: "{1}{B}{G}", cmc: 3, power: "3", toughness: "3", colors: ["B", "G"], keywords: ["First strike", "Deathtouch"] }),
+    "Lightning Bolt": card("Lightning Bolt", "Instant", "Lightning Bolt deals 3 damage to any target.", { mana_cost: "{R}", cmc: 1, colors: ["R"] }),
+    Counterspell: card("Counterspell", "Instant", "Counter target spell.", { mana_cost: "{U}{U}", cmc: 2, colors: ["U"] }),
+    "Wrath of God": card("Wrath of God", "Sorcery", "Destroy all creatures. They can't be regenerated.", { mana_cost: "{2}{W}{W}", cmc: 4, colors: ["W"] }),
+    "Sol Ring": card("Sol Ring", "Artifact", "{T}: Add {C}{C}.", { mana_cost: "{1}", cmc: 1 }),
+  };
+  const scripts: Record<string, string> = {
+    "Lightning Bolt": "Name:Lightning Bolt\nManaCost:R\nTypes:Instant\nA:SP$ DealDamage | ValidTgts$ Any | NumDmg$ 3 | SpellDescription$ CARDNAME deals 3 damage to any target.",
+    Counterspell: "Name:Counterspell\nManaCost:U U\nTypes:Instant\nA:SP$ Counter | TargetType$ Spell | ValidTgts$ Card | SpellDescription$ Counter target spell.",
+    "Wrath of God": "Name:Wrath of God\nManaCost:2 W W\nTypes:Sorcery\nA:SP$ DestroyAll | ValidCards$ Creature | NoRegen$ True",
+    "Glissa Sunslayer": "Name:Glissa Sunslayer\nManaCost:1 B G\nTypes:Legendary Creature Phyrexian Zombie Elf\nPT:3/3\nK:First Strike\nK:Deathtouch",
+    "Sol Ring": "Name:Sol Ring\nManaCost:1\nTypes:Artifact\nA:AB$ Mana | Cost$ T | Produced$ C | Amount$ 2",
+  };
+  const deck = (name: string, list: [string, number][], commander?: string) => ({
+    id: name.toLowerCase(), name, colors: "G", status: "complete", commanderNames: commander ? [commander] : [], commanders: commander ? [{ name: commander, count: 1 }] : [],
+    categories: [{ name: "All", cards: list.map(([n, count]) => ({ name: n, count })) }],
+  }) as unknown as Deck;
+  const bears = deck("Bears", [["Forest", 40], ["Grizzly Bears", 59]]);
+  const goblins: OpponentSpec = { name: "Goblins", archetype: "aggro", colors: "R", commander: "Raging Goblin", policy: { ...DEFAULT_POLICY, burnFace: true, lowLife: 2 },
+    library: ["Mountain", "Raging Goblin", "Mountain", "Lightning Bolt", "Mountain", "Raging Goblin", "Mountain"], pad: ["Mountain"] };
+  const mk = (t: Table, name: string, seat: number) => {
+    const p = new Player(deck(name, [["Forest", 99]]), cards, seat + 1, scripts, { table: t, seat });
+    t.players.push(p);
+    return p;
+  };
+  const gc = (name: string, uid: number) => { const c = cards[name]; return { uid, name, m: scripts[name] ? forgeModel(scripts[name], model(c)) : model(c) }; };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const put = (p: Player, name: string, uid: number) => {
+    const c = gc(name, uid);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    if (c.m.land) (p as any).putLand(c, c.m.land, false); else (p as any).enter(c);
+    const q = p.bf[p.bf.length - 1];
+    q.sick = false;
+    return q;
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = (p: Player) => p as any;
+
+  it("a fixed opponent plays the same opening every game, and the game is played to an end", () => {
+    const a = playTable(bears, cards, 1, scripts, [goblins], 20);
+    const b = playTable(bears, cards, 2, scripts, [goblins], 20);
+    const theirs = (g: typeof a) => g.turns[0].lines.filter((l) => l.includes("[Goblins]"));
+    expect(theirs(a)).toEqual(theirs(b));
+    expect(theirs(a).some((l) => /Cast Raging Goblin/.test(l))).toBe(true);
+    expect(a.table?.opponents).toEqual(["Goblins"]);
+    expect(["won", "lost", "unfinished"]).toContain(a.table?.result);
+    expect(a.turns.length).toBe(20);
+  });
+
+  it("burn kills the creature it can, or a player it can finish", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    put(me, "Grizzly Bears", 501);
+    put(me, "Craw Wurm", 502);
+    const bolt = gc("Lightning Bolt", 601).m.spell;
+    raw(opp).resolve(bolt, "Lightning Bolt");
+    expect(me.bf.map((p) => p.card.name)).toEqual(["Craw Wurm"]); // the Wurm is too big for 3 damage
+    expect(me.graveyard.map((c) => c.name)).toEqual(["Grizzly Bears"]);
+    me.life = 3;
+    raw(opp).resolve(bolt, "Lightning Bolt");
+    expect(me.life).toBe(0);
+    t.sweep();
+    expect(me.alive).toBe(false);
+  });
+
+  it("counters a commander when it can pay", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), ctl = mk(t, "Control", 1);
+    ctl.policy = { ...DEFAULT_POLICY, counterMin: 3 };
+    for (let i = 0; i < 2; i++) put(ctl, "Island", 700 + i);
+    ctl.hand.push(gc("Counterspell", 710));
+    me.commanderTurn["Glissa Sunslayer"] = null;
+    expect(ctl.tryCounter(me, gc("Glissa Sunslayer", 720))).toBe(true);
+    expect(ctl.hand.length).toBe(0);
+    expect(t.log.some((l) => /Counterspell counters Glissa Sunslayer/.test(l))).toBe(true);
+    // Tapped out: no counter.
+    ctl.hand.push(gc("Counterspell", 711));
+    expect(ctl.tryCounter(me, gc("Glissa Sunslayer", 721))).toBe(false);
+  });
+
+  it("theft takes a real rock, and its owner loses the mana", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    put(opp, "Sol Ring", 801);
+    put(opp, "Forest", 802);
+    const before = potential(raw(opp).everythingUntapped());
+    raw(me).resolve([{ k: "steal", n: 1, what: ["rock"], until: "permanent" }], "Test");
+    expect(me.bf.map((p) => p.card.name)).toContain("Sol Ring");
+    expect(potential(raw(opp).everythingUntapped())).toBe(before - 2);
+    expect(me.bf.find((p) => p.card.name === "Sol Ring")?.owner).toBe(opp);
+  });
+
+  it("a first strike, deathtouch blocker kills a big attacker and lives", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const wurm = put(me, "Craw Wurm", 901);
+    const glissa = put(opp, "Glissa Sunslayer", 902);
+    const plan = opp.planBlocks([wurm], me);
+    expect(plan.get(wurm)).toEqual([glissa]);
+    expect(raw(me).fight(wurm, [glissa], false)).toMatchObject({ aDies: true, bDie: [], through: 0 });
+  });
+
+  it("a board wipe takes every creature, and a commander goes home", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    me.commanderTurn["Glissa Sunslayer"] = 2;
+    put(me, "Glissa Sunslayer", 1001);
+    put(me, "Grizzly Bears", 1002);
+    put(opp, "Craw Wurm", 1003);
+    put(opp, "Forest", 1004);
+    raw(opp).resolve(gc("Wrath of God", 1010).m.spell, "Wrath of God");
+    expect(me.bf.length + opp.bf.filter((p) => !p.asLand).length).toBe(0);
+    expect(me.command.map((c) => c.name)).toEqual(["Glissa Sunslayer"]);
+    expect(opp.graveyard.map((c) => c.name)).toEqual(["Craw Wurm"]);
   });
 });

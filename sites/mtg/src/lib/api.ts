@@ -7,8 +7,10 @@ import { LOCAL_SERVER, authHeaders, conn } from "./connection.svelte";
 import type { ArtPosition, Focus } from "./artpos";
 import { getJson as bucketJson, signAll } from "./hosted";
 import type { EngineSpec } from "./goldfish/checks";
+import type { OpponentSpec } from "./goldfish/engine";
 
-export interface GoldfishData { source?: string; commit?: string; fetched?: string; scripts: Record<string, string>; engines: Record<string, EngineSpec> }
+/** opponents: the fixed opponents for games at a table, with their cards' text (opponentCards). */
+export interface GoldfishData { source?: string; commit?: string; fetched?: string; scripts: Record<string, string>; engines: Record<string, EngineSpec>; opponents?: OpponentSpec[]; opponentCards?: Cards }
 import type { Art, Cards, Deck, EditOp, GenJob, GenPlan, GenRequest, GenThemes, HistoryEntry, Proxies } from "./types";
 
 /** "/art/...", "/img?u=...", "/box/..." from this PC's server, made absolute when the hosted page is talking to it. */

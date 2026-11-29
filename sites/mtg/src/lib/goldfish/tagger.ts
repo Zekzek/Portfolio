@@ -24,7 +24,7 @@ export interface CardFilter {
 export type Amount = number | string;
 
 /** A static +N/+0 for some of our creatures (Sliver lords, Koloth's Tribbles). */
-export interface Pump { affected: string; power: number; other: boolean; keywords?: string[] }
+export interface Pump { affected: string; power: number; other: boolean; keywords?: string[]; toughness?: number; color?: Color }
 
 export type Effect =
   | { k: "fetch"; n: number; filter: LandFilter; dest: "battlefield" | "hand" | "split"; tapped: boolean }
@@ -33,7 +33,7 @@ export type Effect =
   | { k: "treasure"; n: Amount; tapped?: boolean }
   | { k: "gold"; n: Amount }
   | { k: "mana"; n: Amount } // add mana of any colour (floating)
-  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean }
+  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean }
   | { k: "landFromHand" }
   | { k: "bounceLand" }
   | { k: "mill"; n: number }
@@ -41,7 +41,7 @@ export type Effect =
   | { k: "explore" } // the creature it's on explores
   | { k: "wipeAt20" } // Amalia: destroy all other creatures if its power is exactly 20
   // Theft, early in a game: what's assumed to be across the table is a mana rock and a mana dork per opponent.
-  | { k: "steal"; n: number; what: Opp[]; until: "eot" | "permanent"; give?: boolean }
+  | { k: "steal"; n: number; what: Opp[]; until: "eot" | "permanent"; give?: boolean; all?: boolean }
   | { k: "copyOpp"; n: number; what: Opp[] } // a token copy of an opponent's mana rock or dork
   | { k: "surveil"; n: number } // look at the top n; lands go to the graveyard when we can play them from there
   | { k: "discard"; n: number }
@@ -53,7 +53,36 @@ export type Effect =
   | { k: "prepare"; who: "self" | "one" | "all" }
   // Exile up to n of our creatures and return them (now, or at the next end step): "enters" abilities happen again.
   | { k: "flicker"; n: number; delayed: boolean }
-  | { k: "rock"; n: Amount; name: string; out: Color[][] }; // a mana rock token that stays (Heartwood: {T}: add R or G)
+  | { k: "rock"; n: Amount; name: string; out: Color[][] } // a mana rock token that stays (Heartwood: {T}: add R or G)
+  // Interaction, used only at a table (a goldfish game holds these cards): one target permanent (or player, for
+  // damage to "any target"), every creature, a spell on the stack, or each opponent's life.
+  | { k: "removal"; how: "destroy" | "exile" | "bounce" | "damage"; n?: Amount; target: TargetSpec; token?: { power: number; toughness: number; type: string }; lifeForPower?: boolean }
+  | { k: "wipe"; how: "destroy" | "shrink" | "damage" | "bounce"; n?: Amount; types: string[] } // shrink: -X/-X, X chosen (Toxic Deluge)
+  | { k: "counter"; what: "any" | "noncreature" | "creature"; unless?: number }
+  | { k: "drain"; n: Amount } // each opponent loses n life
+  | { k: "faceDamage"; n: Amount; who: "defender" | "each" }; // damage to the player being attacked (Hellrider), or to each opponent
+
+/** What a removal spell can hit. */
+export interface TargetSpec {
+  types: string[]; // "Creature", "Artifact", "Enchantment", "Land", "Planeswalker", "Permanent"
+  players?: boolean; // can hit a player instead ("any target", "target player or planeswalker")
+  permanents?: boolean; // false: players only
+  not?: string[]; // "Black", "Land", "Creature"
+  opp?: boolean; // an opponent's only
+}
+
+/** A trigger on something another player (or any player) does: "whenever an opponent casts a spell",
+ *  "whenever a creature dies", "whenever an opponent draws a card". */
+export interface TableTrigger {
+  on: "cast" | "dies" | "enters" | "draw" | "attacked" | "damaged";
+  who: "you" | "opponent" | "any"; // whose spell / creature / draw
+  types?: string[]; // card types it cares about ("Creature", "Land"); empty = any
+  other?: boolean; // not this card itself
+  nontoken?: boolean;
+  unless?: Cost; // the triggering player can pay this to stop it (Rhystic Study, Smothering Tithe)
+  effects: Effect[];
+  label: string;
+}
 
 /** What's assumed to be on an opponent's side early on, for theft and copy effects. */
 export type Opp = "rock" | "dork";
@@ -160,6 +189,27 @@ export interface Model {
   equipKeywords?: string[]; // keywords the equipped creature gets
   notes?: string[]; // approximations made when reading it
   idle?: boolean; // does nothing in a goldfish game (set by the engine)
+  // At a table:
+  kw?: string[]; // combat keywords: Flying, Reach, Trample, Menace, Vigilance, Deathtouch, First Strike, Indestructible, Hexproof, Shroud
+  leaves?: Effect[]; // when it leaves the battlefield (Thragtusk)
+  allyAttacks?: Effect[]; // whenever a creature you control attacks (Hellrider)
+  uncounterable?: boolean;
+  taxOpp?: number; // opponents' spells cost this much more (Grand Arbiter Augustin IV)
+  selfReduce?: string; // costs {1} less for each of these on the battlefield (Blasphemous Act: "Count$Valid Creature")
+  holdsExiled?: boolean; // returns what it exiled when it leaves (Oblivion Ring)
+  tableTriggers?: TableTrigger[];
+}
+
+const KEYWORDS = ["Flying", "Reach", "Trample", "Menace", "Vigilance", "Deathtouch", "First Strike", "Double Strike", "Indestructible", "Hexproof", "Shroud", "Lifelink", "Haste", "Defender"];
+/** The combat keywords among a card's keywords. */
+export function combatKeywords(kws: string[]): string[] {
+  return KEYWORDS.filter((k) => kws.some((x) => x.toLowerCase() === k.toLowerCase() || x.split(":")[0].toLowerCase() === k.toLowerCase()));
+}
+
+/** Effects that only do something to other players (removal, wipes, counters, drains). */
+export function interactive(m: Model): boolean {
+  const all = [...m.spell, ...m.etb];
+  return all.some((e) => e.k === "removal" || e.k === "wipe" || e.k === "counter" || e.k === "drain" || e.k === "faceDamage");
 }
 
 const NUM: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
@@ -375,6 +425,7 @@ export function model(card: Card, opts: { chosenType?: string } = {}): Model {
     hold: null,
     ignored: [],
     role: "other",
+    kw: combatKeywords(kw),
   };
   if (types.includes("Land")) {
     m.land = landModel(card, text, typeLine, produced);
