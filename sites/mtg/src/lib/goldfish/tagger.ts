@@ -48,7 +48,12 @@ export type Effect =
   | { k: "sacLand" }
   | { k: "lander"; n: number }
   | { k: "landsFromGraveyard"; tapped: boolean }
-  | { k: "putBack"; n: number }; // put cards from hand back on top (Brainstorm)
+  | { k: "putBack"; n: number } // put cards from hand back on top (Brainstorm)
+  // Prepare (Secrets of Strixhaven): this creature, one of ours (the best one that isn't), or all of ours become prepared.
+  | { k: "prepare"; who: "self" | "one" | "all" }
+  // Exile up to n of our creatures and return them (now, or at the next end step): "enters" abilities happen again.
+  | { k: "flicker"; n: number; delayed: boolean }
+  | { k: "rock"; n: Amount; name: string; out: Color[][] }; // a mana rock token that stays (Heartwood: {T}: add R or G)
 
 /** What's assumed to be on an opponent's side early on, for theft and copy effects. */
 export type Opp = "rock" | "dork";
@@ -148,6 +153,9 @@ export interface Model {
   // An adventure or omen card's instant/sorcery half, cast instead of the permanent (then exiled, or shuffled back).
   alt?: Model;
   altKind?: "adventure" | "omen";
+  prepare?: Model; // a prepare creature's spell: cast as a copy while the creature is prepared
+  entersPrepared?: boolean;
+  copyPrepared?: boolean; // Codie, Ravenous Codex: copies each prepared spell we cast
   doubleStrike?: boolean;
   equipKeywords?: string[]; // keywords the equipped creature gets
   notes?: string[]; // approximations made when reading it

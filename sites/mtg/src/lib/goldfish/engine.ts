@@ -6,20 +6,22 @@ import { ANY, colorsOf, costText, costValue, maxX, pay, potential, type Color, t
 import { BASIC_TYPES, model, type Opp, type Amount, type CardFilter, type Effect, type LandFilter, type LandModel, type Model } from "./tagger.ts";
 import { forgeModel } from "./forge.ts";
 
-export interface GameCard { uid: number; name: string; m: Model; of?: GameCard } // of: the card whose adventure/omen half this is
+// of: the card whose adventure/omen half this is; prepFrom: the prepared creature (its uid) whose spell copy this is
+export interface GameCard { uid: number; name: string; m: Model; of?: GameCard; prepFrom?: number }
 
 interface Perm {
   uid: number;
   card: GameCard;
   tapped: boolean;
   sick: boolean;
-  token?: "Treasure" | "Gold" | "Lander" | "creature" | "stolen";
+  token?: "Treasure" | "Gold" | "Lander" | "creature" | "stolen" | "rock";
   borrowed?: boolean; // stolen until end of turn
   power: number;
   asLand?: LandModel; // a land (or an MDFC played as its land face)
   chosen?: Color[]; // a pathway's face
   level?: number;
   attachedTo?: number; // an Equipment: the creature it's on
+  prepared?: boolean; // a prepare creature whose spell can be cast as a copy
 }
 
 export interface TurnLog {
@@ -179,6 +181,7 @@ export class Game {
   log: string[] = [];
   castThisTurn: string[] = [];
   pendingCascade = false; // Codie's mana was used: the next spell cascades into an instant or sorcery
+  delayedReturn: GameCard[] = []; // flickered until the end step (Eerie Interlude)
   unmodelled: Record<string, string[]> = {};
   creatureEntersCount = new Map<number, number>();
   private uid = 0;
@@ -201,11 +204,12 @@ export class Game {
         const card = cards[name];
         const base = card ? model(card, { chosenType }) : blankModel(name, null);
         const script = scripts[name];
-        const m: Model = card && script ? forgeModel(script, base, (card.produced_mana ?? []) as Color[], { chosenType }) : { ...base, source: "oracle" };
+        const m: Model = card && script ? forgeModel(script, base, (card.produced_mana ?? []) as Color[], { chosenType, scriptOf: (n) => scripts[n] }) : { ...base, source: "oracle" };
         // A board wipe would only kill our own creatures.
         if (!m.hold && card && !m.types.includes("Creature") && /(?:All|each) creatures? get -|Destroy all (?:creatures|nonland)|damage to each creature/.test(card.oracle_text ?? "")) m.hold = "board wipe";
         m.idle = idle(m, card?.oracle_text ?? "");
         if (m.alt) m.alt.idle = idle(m.alt);
+        if (m.prepare) m.prepare.idle = idle(m.prepare);
         models.set(name, m);
       }
       return { uid: ++this.uid, name, m: models.get(name)! };
@@ -346,6 +350,7 @@ export class Game {
     if (m.hold || m.types.includes("Land")) return null;
     const permanent = !m.types.includes("Instant") && !m.types.includes("Sorcery");
     if (permanent && this.statics().noPermanents) return null;
+    if (m.spell.some((e) => e.k === "flicker") && !this.flickerTargets(1).length) return null;
     const cost = this.costOf(c, fromCommand);
     const src = this.sources();
     const creature = m.types.includes("Creature");
@@ -365,6 +370,7 @@ export class Game {
     if (m.role === "ramp" && this.turn <= 6) v += 3;
     if (m.role === "draw") v += 1;
     if (fromCommand) v += 2.5;
+    if (c.prepFrom != null) v += 1 + (this.bf.some((p) => p.card.m.copyPrepared) ? m.mv + (m.role === "draw" ? 1 : 0) : 0);
     if (m.extraLands && this.landOptions().length > 1) v += 2;
     return v;
   }
@@ -376,6 +382,8 @@ export class Game {
       // An adventure or omen card's spell half (Swift End, Coil and Catch).
       ...this.hand.filter((c) => c.m.alt).map((c) => ({ card: { uid: c.uid, name: c.m.alt!.name, m: c.m.alt!, of: c }, fromCommand: false })),
       ...this.command.map((c) => ({ card: c, fromCommand: true })),
+      // A prepared creature's spell, cast as a copy (Codie, Ravenous Codex copies it again).
+      ...this.bf.filter((p) => p.prepared && p.card.m.prepare).map((p) => ({ card: { uid: p.uid, name: p.card.m.prepare!.name, m: p.card.m.prepare!, prepFrom: p.uid }, fromCommand: false })),
     ]
       .filter((o) => (mode === "eot" ? o.card.m.types.includes("Instant") : !o.card.m.types.includes("Instant") || o.card.m.role !== "draw"))
       .filter((o) => this.canGive(o.card))
@@ -427,12 +435,16 @@ export class Game {
       this.command = this.command.filter((c) => c !== card);
       this.casts[card.name] = (this.casts[card.name] ?? 0) + 1;
       if (this.commanderTurn[card.name] == null) this.commanderTurn[card.name] = this.turn;
+    } else if (card.prepFrom != null) {
+      const p = this.bf.find((q) => q.uid === card.prepFrom);
+      if (p) p.prepared = false;
+      this.ev("prepared");
     } else {
       this.hand = this.hand.filter((c) => c !== (card.of ?? card));
     }
     this.castThisTurn.push(card.name);
     const how = free ? "free" : `${costText(cost)}${x ? ` (X=${x})` : ""} with ${paid.join(", ") || "floating mana"}`;
-    this.say(`Cast ${card.name}${fromCommand ? " (commander)" : ""}${card.m.idle ? " (no effect in a goldfish)" : ""} for ${how}${others.length ? `; also castable: ${[...new Set(others)].join(", ")}` : ""}`);
+    this.say(`Cast ${card.name}${card.prepFrom != null ? ` (prepared, from ${this.bf.find((q) => q.uid === card.prepFrom)?.card.name ?? "?"})` : ""}${fromCommand ? " (commander)" : ""}${card.m.idle ? " (no effect in a goldfish)" : ""} for ${how}${others.length ? `; also castable: ${[...new Set(others)].join(", ")}` : ""}`);
     if (card.m.ignored.length) this.unmodelled[card.name] = card.m.ignored;
     const m = card.m;
     // Cascade.
@@ -451,7 +463,15 @@ export class Game {
     if (m.types.includes("Instant") || m.types.includes("Sorcery")) {
       for (const p of this.bf) if (p.card.m.magecraft.length) this.resolve(p.card.m.magecraft, p.card.name);
       this.resolve(m.spell, card.name, x);
-      if (card.of?.m.altKind === "adventure") {
+      if (card.prepFrom != null) {
+        // The copy ceases to exist; Codie, Ravenous Codex copies it first.
+        const codie = this.bf.find((p) => p.card.m.copyPrepared);
+        if (codie) {
+          this.say(`  ${codie.card.name} copies ${card.name}`);
+          this.ev("preparedCopy");
+          this.resolve(m.spell, `${card.name} (copy)`, x);
+        }
+      } else if (card.of?.m.altKind === "adventure") {
         // On an adventure: exiled, and the permanent castable from there later (not simulated).
         this.exile.push(card.of);
         this.say(`  ${card.of.name} goes on an adventure (exiled)`);
@@ -493,8 +513,38 @@ export class Game {
     const m = card.m;
     const p: Perm = { uid: card.uid, card, tapped, sick: true, power: m.power };
     this.bf.push(p);
+    if (m.entersPrepared) this.setPrepared(p, "enters prepared");
     this.resolve(m.etb, card.name);
     if (this.isCreature(p)) this.creatureEntered(p);
+  }
+
+  /** A prepare creature becomes prepared: a copy of its spell waits in exile. */
+  private setPrepared(p: Perm, why: string) {
+    if (!p.card.m.prepare || p.prepared) return false;
+    p.prepared = true;
+    this.say(`  ${p.card.name} ${why}: ${p.card.m.prepare.name} ready`);
+    return true;
+  }
+
+  /** Our prepare creatures that aren't prepared, best spell first. */
+  private unprepared(): Perm[] {
+    return this.bf.filter((p) => p.card.m.prepare && !p.prepared && !p.borrowed).sort((a, b) => b.card.m.prepare!.mv - a.card.m.prepare!.mv);
+  }
+
+  /** Creatures worth flickering: prepare creatures that would come back prepared (commanders stay put). */
+  private flickerTargets(n: number): Perm[] {
+    return this.bf.filter((p) => !p.token && p.card.m.entersPrepared && p.card.m.prepare && !p.prepared && !(p.card.name in this.commanderTurn)).slice(0, n);
+  }
+
+  private flicker(n: number, delayed: boolean, from: string) {
+    const ts = this.flickerTargets(n);
+    if (!ts.length) { this.say(`  ${from}: nothing worth flickering`); return; }
+    this.bf = this.bf.filter((p) => !ts.includes(p));
+    this.say(`  ${from} flickers ${summarize(ts.map((p) => p.card.name))}${delayed ? " (back at the end step)" : ""}`);
+    for (const p of ts) {
+      if (delayed) this.delayedReturn.push(p.card);
+      else this.enter(p.card);
+    }
   }
 
   private creatureEntered(p: Perm) {
@@ -695,6 +745,22 @@ export class Game {
       switch (e.k) {
         case "gainLife": this.gainLife(this.amount(e.n, from), from); break;
         case "explore": this.explore(src ?? this.bf.find((p) => p.card.name === from.replace(/ \(.*\)$/, "")), from); break;
+        case "prepare": {
+          if (e.who === "all") { const n = this.unprepared().filter((p) => this.setPrepared(p, `prepared by ${from}`)).length; if (!n) this.say(`  ${from}: nothing to prepare`); }
+          else if (e.who === "one") { const t = this.unprepared()[0]; if (t) this.setPrepared(t, `prepared by ${from}`); }
+          else { const me = src ?? this.bf.find((p) => p.card.name === from.replace(/ \(.*\)$/, "")); if (me) this.setPrepared(me, "becomes prepared"); }
+          break;
+        }
+        case "flicker": this.flicker(e.n, e.delayed, from); break;
+        case "rock": {
+          const n = this.amount(e.n, from);
+          for (let i = 0; i < n; i++) {
+            const m: Model = { ...blankModel(e.name, { cost: 0, out: e.out }), types: ["Artifact"] };
+            this.bf.push({ uid: ++this.uid + 100000, card: { uid: this.uid, name: e.name, m }, tapped: false, sick: true, token: "rock", power: 0 });
+          }
+          this.say(`  ${from}: ${n} ${e.name} token${n > 1 ? "s" : ""}`);
+          break;
+        }
         case "wipeAt20": {
           if (!src || this.powerOf(src) !== 20) break;
           const others = this.bf.filter((p) => p !== src && this.isCreature(p));
@@ -1019,11 +1085,11 @@ export class Game {
   }
 
   // ---------- abilities with spare mana ----------
-  private activate(eot: boolean): boolean {
+  private activate(eot: boolean, prepareOnly = false): boolean {
     for (const p of [...this.bf]) {
       // Fetch lands with a mana cost (Panorama, Blighted Woodland).
       const f = p.asLand?.fetch;
-      if (f && !f.onEnter && (f.cost.generic || f.cost.pips.length) && !p.tapped) {
+      if (f && !prepareOnly && !f.onEnter && (f.cost.generic || f.cost.pips.length) && !p.tapped) {
         const others = this.sources().filter((s) => s.id !== String(p.uid));
         const pm = pay(others, f.cost);
         if (pm && this.library.some((c) => this.matchesLand(c, f.filter))) {
@@ -1033,8 +1099,12 @@ export class Game {
           return true;
         }
       }
-      if (p.asLand) continue;
+      if (p.asLand && !p.card.m.activated.some((a) => a.effects.some((e) => e.k === "prepare"))) continue;
       for (const a of p.card.m.activated) {
+        // Prepare: worth it for one creature (a land, Tomekeeper) or two or more (Codie, Ravenous Codex's WUBRG).
+        const prep = a.effects.find((e) => e.k === "prepare");
+        if (prepareOnly && !prep) continue;
+        if (prep && (eot || this.unprepared().length < (prep.k === "prepare" && prep.who === "all" ? 2 : 1))) continue;
         if (a.level) {
           if ((p.level ?? 1) >= a.level || eot) continue;
           const pm = pay(this.sources(), a.cost);
@@ -1083,6 +1153,7 @@ export class Game {
     let guard = 0;
     while (guard++ < 60) {
       if (this.landsPlayed < 1 + this.statics().extraLands && this.playLand()) continue;
+      if (label === "main 1" && this.activate(false, true)) continue;
       const s = this.chooseSpell("main");
       if (s) { this.cast(s.card, s.fromCommand, s.cost, s.x, s.others); continue; }
       if (label === "main 1" && this.equip()) continue;
@@ -1118,6 +1189,12 @@ export class Game {
       this.say(`${summarize(back.map((p) => p.card.name))} ${back.length > 1 ? "go" : "goes"} back to ${back.length > 1 ? "their owners" : "its owner"}`);
     }
     for (const p of [...this.bf]) if (p.card.m.endStep.length && !p.token) this.resolve(p.card.m.endStep, `${p.card.name} (end step)`);
+    if (this.delayedReturn.length) {
+      const back = this.delayedReturn;
+      this.delayedReturn = [];
+      this.say(`${summarize(back.map((c) => c.name))} come${back.length > 1 ? "" : "s"} back`);
+      for (const c of back) this.enter(c);
+    }
     while (this.hand.length > 7) {
       const w = this.worstInHand()!;
       this.hand = this.hand.filter((c) => c !== w);

@@ -143,6 +143,7 @@ function token(script: string, n: Amount, tapped: boolean): Effect | null {
   if (/treasure/.test(script)) return { k: "treasure", n, tapped };
   if (/gold/.test(script)) return { k: "gold", n };
   if (/lander/.test(script)) return { k: "lander", n: typeof n === "number" ? n : 1 };
+  if (/heartwood/.test(script)) return { k: "rock", n, name: "Heartwood", out: [["R", "G"]] }; // Soul Tether's artifact: {T}: add R or G
   const m = /^[wubrgc]+_(\d+)_(\d+)_(?:[a-z]+_)*?([a-z]+)(?:_|$)/.exec(script);
   if (m) {
     // The creature type is the first word after the P/T that isn't a keyword or ability tag.
@@ -216,10 +217,31 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
     case "Mana":
       out.effects.push({ k: "mana", n: amount(p.Amount, face) });
       break;
+    case "AlterAttribute": {
+      // Prepare. Conditional ones ("if three or more creature cards are in your graveyard") and ones with a cost
+      // beyond mana (Emeritus of Ideation exiles eight cards) aren't simulated.
+      const conditional = Object.keys(p).some((k) => /^Condition/.test(k)) || /ExileFromGrave/.test(p.Cost ?? "");
+      if (!/Prepared/.test(p.Attributes ?? "") || p.Activate === "False" || conditional) { out.ignored.push(desc); break; }
+      out.effects.push({ k: "prepare", who: /^Valid /.test(p.Defined ?? "") ? "all" : p.ValidTgts ? "one" : "self" });
+      break;
+    }
     case "ChangeZone": {
       const origin = p.Origin ?? "";
       const dest = p.Destination ?? "";
       const ct = p.ChangeType ?? "";
+      // Flicker: exile our own creature(s), then return them now (Ephemerate) or at the next end step (Eerie Interlude).
+      if (origin === "Battlefield" && dest === "Exile" && /Creature[^,]*YouCtrl/.test(p.ValidTgts ?? "") && p.SubAbility && face.svars[p.SubAbility]) {
+        const sub = params(face.svars[p.SubAbility]);
+        const now = sub.$api === "ChangeZone" && sub.Destination === "Battlefield";
+        const delayed = sub.$api === "DelayedTrigger";
+        if (now || delayed) {
+          const max = p.TargetMax ?? "1";
+          out.effects.push({ k: "flicker", n: /^\d+$/.test(max) ? Number(max) : 99, delayed });
+          // The return and clean-up steps are part of the flicker.
+          for (let s: string | undefined = p.SubAbility; s && face.svars[s] && !seen.has(s); s = params(face.svars[s]).SubAbility) seen.add(s);
+          return out;
+        }
+      }
       if (origin === "Library" && dest === "Battlefield" && p.GainControl === "True" && /Opponent/.test(p.ValidTgts ?? "") && ct === "Artifact") {
         out.effects.push({ k: "steal", n: 1, what: ["rock"], until: "permanent" });
         break;
@@ -315,7 +337,7 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
         for (const c of (p.Choices ?? "").split(",")) {
           if (!face.svars[c] || seen.has(c)) continue;
           const r = chain(params(face.svars[c]), face, new Set(seen));
-          if (r.effects.some((e) => e.k === "steal" || e.k === "copyOpp")) { out.effects.push(...r.effects); break; }
+          if (r.effects.some((e) => e.k === "steal" || e.k === "copyOpp" || e.k === "prepare")) { out.effects.push(...r.effects); break; }
         }
         if (out.effects.length) break;
       }
@@ -485,10 +507,29 @@ function pumpOf(s: Params): Pump | null {
   return { affected: type, power, other: parts.includes("Other") };
 }
 
-/** Build a card's model from its Forge script, starting from the oracle-text model for anything the script leaves out. */
-export function forgeModel(script: string, base: Model, produced: Color[] = [], opts: { chosenType?: string } = {}): Model {
+/** Build a card's model from its Forge script, starting from the oracle-text model for anything the script leaves out.
+ *  `scriptOf` looks up another card's script: a prepare card's spell face is often "CopyFaceFrom:Reanimate". */
+export function forgeModel(script: string, base: Model, produced: Color[] = [], opts: { chosenType?: string; scriptOf?: (name: string) => string | undefined } = {}): Model {
   const m = forgeFace(script, base, produced, opts);
   const { faces, mode } = parseScript(script);
+  // Prepare cards: the second face is the spell, cast only as a copy while the creature is prepared.
+  if (mode === "Prepare") {
+    const altText = script.split(/^ALTERNATE\s*$/m)[1] ?? "";
+    const from = /^CopyFaceFrom:(.+?)\s*$/m.exec(altText)?.[1];
+    const faceText = from ? opts.scriptOf?.(from)?.split(/^ALTERNATE\s*$/m)[0] : altText;
+    const f = faceText ? parseScript(faceText).faces[0] : undefined;
+    if (f) {
+      const cost = manaCostOf(f.manaCost);
+      const prepBase: Model = {
+        ...base, name: f.name, types: f.types.filter((t) => t === "Instant" || t === "Sorcery"), subtypes: [], power: 0, toughness: 0,
+        colors: [...new Set(cost.pips.flat())].filter((c) => c !== "C") as Color[], mv: costValue(cost), backLand: null,
+      };
+      delete prepBase.alt;
+      delete prepBase.prepare;
+      delete prepBase.entersPrepared;
+      m.prepare = forgeFace(faceText!, prepBase, produced, opts);
+    } else m.ignored.push(`prepare spell${from ? ` (${from})` : ""} not found`);
+  }
   // Adventure and omen cards: the second face is an instant or sorcery cast from hand instead of the permanent.
   if ((mode === "Adventure" || mode === "Omen") && faces[1]) {
     const f = faces[1];
@@ -529,6 +570,15 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
   m.lifelink = kw.includes("Lifelink");
   if (kw.includes("Defender")) m.canAttack = false;
   if (kw.includes("Changeling") && !m.subtypes.includes("Shapeshifter")) m.subtypes = [...m.subtypes, "Shapeshifter"];
+  for (const k of kw) {
+    // "This creature enters prepared."
+    const er = /^ETBReplacement:\w+:(\w+)/.exec(k);
+    if (er && /AlterAttribute.*Attributes\$ Prepared/.test(face.svars[er[1]] ?? "")) m.entersPrepared = true;
+  }
+  // "This creature enters prepared" written as a replacement (Emeritus of Woe).
+  for (const r of face.replacements) {
+    if (r.Event === "Moved" && r.ValidCard === "Card.Self" && r.Destination === "Battlefield" && /AlterAttribute.*Attributes\$ Prepared/.test(face.svars[r.ReplaceWith ?? ""] ?? "")) m.entersPrepared = true;
+  }
   for (const k of kw) {
     const aff = /^Affinity:(\w+)/.exec(k);
     if (aff) m.affinity = aff[1].replace(/s$/, "").replace(/^Artifact$/, "artifact");
@@ -571,7 +621,14 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       const r = chain(params(face.svars[t.Execute ?? ""] ?? ""), face);
       if (r.effects.length && r.effects.every((e) => e.k === "gainLife")) m.etb.push(...r.effects);
     }
-    for (const a of face.abilities) if (!["Mana", "ManaReflected", "ChangeZone"].includes(a.$api ?? "")) m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"));
+    for (const a of face.abilities) {
+      if (["Mana", "ManaReflected", "ChangeZone"].includes(a.$api ?? "")) continue;
+      // Skycoach Waypoint, Hexhaven Dueling Arena: "{3},{T}: target creature becomes prepared".
+      const r = a.$kind === "AB" ? chain(a, face) : null;
+      const c = forgeCost(a.Cost);
+      if (r && r.effects.some((e) => e.k === "prepare") && !/attacked/i.test(a.ValidTgts ?? "")) m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, effects: r.effects });
+      else m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"));
+    }
     return finishForge(m);
   }
   if (mode === "Modal" && faces[1]?.types.includes("Land") && !face.types.includes("Land")) m.backLand = landModel(faces[1], produced);
@@ -600,7 +657,9 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     if (a.$kind === "AB") {
       const c = forgeCost(a.Cost);
       const r = chain(a, face);
-      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil");
+      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare");
+      // A cost of tapping other creatures (Harmonized Trio) isn't simulated: leave those abilities out.
+      if (/tapXType/.test(a.Cost ?? "")) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
       if (useful && !r.hold) m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, effects: r.effects });
       else m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"));
     }
@@ -628,6 +687,11 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       m.creatureEnters.push(...r.effects);
       continue;
     }
+    // Codie, Ravenous Codex: "whenever you cast a prepared spell, copy it".
+    if (t.Mode === "SpellCast" && /prepared/i.test(t.ValidCard ?? "") && /CopySpellAbility/.test(face.svars[t.Execute ?? ""] ?? "")) {
+      m.copyPrepared = true;
+      continue;
+    }
     // Prism Ring, Staff of the Sun Magus, Tablet of the Guilds: whenever you cast a spell of a colour.
     if ((t.Mode === "SpellCast" || t.Mode === "SpellCastOrCopy") && !/Instant,Sorcery/.test(t.ValidCard ?? "") && (!t.ValidActivatingPlayer || t.ValidActivatingPlayer === "You")) {
       const col = /^Card\.(White|Blue|Black|Red|Green)$/.exec(t.ValidCard ?? "");
@@ -650,6 +714,10 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     const desc = (t.TriggerDescription ?? t.Mode ?? "").replace(/CARDNAME|NICKNAME/g, "~");
     if (!slot) { m.ignored.push(desc); continue; }
     const r = chain(params(face.svars[t.Execute ?? ""] ?? ""), face);
+    // "Becomes prepared if two or more creatures died this turn": a trigger condition the simulator can't check.
+    // (Only "if it isn't prepared" is safe to drop: preparing a prepared creature does nothing.)
+    const condition = Object.keys(t).some((k) => /^(IsPresent|CheckSVar|Condition)/.test(k)) && !/IsPrepared/.test(t.CheckSVar ?? "");
+    if (condition && r.effects.some((e) => e.k === "prepare")) { r.effects = r.effects.filter((e) => e.k !== "prepare"); r.ignored.push(desc); }
     (m[slot] as Effect[]).push(...r.effects);
     if (r.ignored.length || !r.effects.length) m.ignored.push(desc);
     if (slot === "creatureEnters" && /ResolvedThisTurn/.test(JSON.stringify(face.svars))) m.creatureEntersLimit = 2;
@@ -713,6 +781,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     const desc = (r.Description ?? r.Event ?? "").replace(/CARDNAME|NICKNAME/g, "~");
     if (r.Event === "Moved" && /^Land\.YouCtrl/.test(r.ValidCard ?? "") && /Untap/.test(face.svars[r.ReplaceWith ?? ""] ?? "")) { m.landsUntapped = true; continue; }
     if (r.Event === "CreateToken" && r.ValidToken === "Treasure") { m.extraTreasure = true; continue; }
+    if (r.Event === "Moved" && /AlterAttribute.*Attributes\$ Prepared/.test(face.svars[r.ReplaceWith ?? ""] ?? "")) continue; // enters prepared (above)
     m.ignored.push(desc);
   }
 

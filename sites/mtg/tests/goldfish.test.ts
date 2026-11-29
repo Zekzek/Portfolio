@@ -307,3 +307,59 @@ describe("goldfish lifegain, explore and theft", () => {
     expect(greed.spell[0]).toEqual({ k: "steal", n: 1, what: ["dork"], until: "eot" });
   });
 });
+
+describe("goldfish prepare", () => {
+  const RECALL = "Name:Ancestral Recall\nManaCost:U\nTypes:Instant\nA:SP$ Draw | NumCards$ 3 | ValidTgts$ Player | SpellDescription$ Target player draws three cards.";
+  const EMERITUS = "Name:Emeritus of Ideation\nManaCost:3 U U\nTypes:Creature Human Wizard\nPT:5/5\nK:ETBReplacement:Other:DBPrepare\nSVar:DBPrepare:DB$ AlterAttribute | Attributes$ Prepared\nAlternateMode:Prepare\n\nALTERNATE\n\nCopyFaceFrom:Ancestral Recall";
+  const RAVENOUS = "Name:Codie, Ravenous Codex\nManaCost:3\nTypes:Legendary Artifact Creature Book Construct\nPT:1/4\nT:Mode$ SpellCast | ValidCard$ Card.prepared | ValidActivatingPlayer$ You | Execute$ TrigCopySpell | TriggerZones$ Battlefield\nSVar:TrigCopySpell:DB$ CopySpellAbility | Defined$ TriggeredSpellAbility | MayChooseTarget$ True\nA:AB$ AlterAttribute | Cost$ W U B R G T | Defined$ Valid Creature.YouCtrl | Attributes$ Prepared";
+
+  it("reads a prepare card's spell from the card it copies, and that it enters prepared", () => {
+    const m = forgeModel(EMERITUS, model(card("Emeritus of Ideation", "Creature — Human Wizard // Instant", "This creature enters prepared.")), [], { scriptOf: (n) => (n === "Ancestral Recall" ? RECALL : undefined) });
+    expect(m.entersPrepared).toBe(true);
+    expect(m.prepare?.name).toBe("Ancestral Recall");
+    expect(m.prepare?.spell).toEqual([{ k: "draw", n: 3 }]);
+  });
+
+  it("reads Ravenous: copies prepared spells, WUBRG prepares the board", () => {
+    const m = forgeModel(RAVENOUS, model(card("Codie, Ravenous Codex", "Legendary Artifact Creature — Book Construct", "")));
+    expect(m.copyPrepared).toBe(true);
+    expect(m.activated[0].effects).toEqual([{ k: "prepare", who: "all" }]);
+    expect(m.castTriggers ?? []).toEqual([]);
+  });
+
+  it("a prepare trigger with a condition isn't simulated", () => {
+    const woe = forgeModel("Name:Emeritus of Woe\nManaCost:3 B\nTypes:Creature\nPT:5/4\nT:Mode$ Phase | Phase$ End of Turn | ValidPlayer$ You | CheckSVar$ X | SVarCompare$ GE2 | Execute$ TrigPrepare | TriggerZones$ Battlefield\nSVar:TrigPrepare:DB$ AlterAttribute | Attributes$ Prepared\nSVar:X:Count$ThisTurnEntered_Graveyard_from_Battlefield_Creature",
+      model(card("Emeritus of Woe", "Creature", "")));
+    expect(woe.endStep).toEqual([]);
+    const prodigy = forgeModel("Name:Woodwork Prodigy\nManaCost:2 RG\nTypes:Creature\nPT:3/3\nT:Mode$ Phase | Phase$ Upkeep | CheckSVar$ Count$ValidSelf Card.!IsPrepared | ValidPlayer$ You | TriggerZones$ Battlefield | Execute$ TrigPrepare\nSVar:TrigPrepare:DB$ AlterAttribute | Attributes$ Prepared",
+      model(card("Woodwork Prodigy", "Creature", "")));
+    expect(prodigy.upkeep).toEqual([{ k: "prepare", who: "self" }]);
+  });
+
+  it("reads Soul Tether's Heartwood as a mana rock token", () => {
+    const m = forgeModel("Name:Soul Tether\nManaCost:2 RG\nTypes:Sorcery\nA:SP$ Token | TokenScript$ rg_a_heartwood", model(card("Soul Tether", "Sorcery", "Create a Heartwood token.")));
+    expect(m.spell).toEqual([{ k: "rock", n: 1, name: "Heartwood", out: [["R", "G"]] }]);
+  });
+
+  it("reads flicker, now or at the end step", () => {
+    const eph = forgeModel("Name:Ephemerate\nManaCost:W\nTypes:Instant\nA:SP$ ChangeZone | ValidTgts$ Creature.YouCtrl | Origin$ Battlefield | Destination$ Exile | RememberTargets$ True | SubAbility$ DBReturn\nSVar:DBReturn:DB$ ChangeZone | Defined$ Remembered | Origin$ Exile | Destination$ Battlefield | SubAbility$ DBCleanup\nSVar:DBCleanup:DB$ Cleanup | ClearRemembered$ True",
+      model(card("Ephemerate", "Instant", "")));
+    expect(eph.spell).toEqual([{ k: "flicker", n: 1, delayed: false }]);
+    expect(eph.ignored).toEqual([]);
+  });
+
+  it("casts a prepared creature's spell and Ravenous copies it", () => {
+    const cards: Cards = {
+      "Emeritus of Ideation": card("Emeritus of Ideation", "Creature — Human Wizard // Instant", "This creature enters prepared.", { mana_cost: "{3}{U}{U} // {U}", cmc: 5 }),
+      "Codie, Ravenous Codex": card("Codie, Ravenous Codex", "Legendary Artifact Creature — Book Construct", "", { mana_cost: "{3}", cmc: 3 }),
+      Island: card("Island", "Basic Land — Island", "({T}: Add {U}.)", { produced_mana: ["U"] }),
+    };
+    const deck = { id: "t", name: "t", colors: "U", commanders: [{ name: "Codie, Ravenous Codex" }],
+      categories: [{ name: "Lands", cards: [{ name: "Island", count: 60 }] }, { name: "Creatures", cards: [{ name: "Emeritus of Ideation", count: 39 }] }] } as unknown as Deck;
+    const scripts = { "Emeritus of Ideation": EMERITUS, "Ancestral Recall": RECALL, "Codie, Ravenous Codex": RAVENOUS };
+    const g = new Game(deck, cards, 3, scripts).play(8);
+    const lines = g.turns.flatMap((t) => t.lines);
+    expect(lines.some((l) => /Cast Ancestral Recall \(prepared, from Emeritus of Ideation\)/.test(l))).toBe(true);
+    expect(lines.some((l) => /Codie, Ravenous Codex copies Ancestral Recall/.test(l))).toBe(true);
+  });
+});
