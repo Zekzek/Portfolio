@@ -192,20 +192,22 @@
         // bay_lid prints bay side down (mirrored in z from where it goes); eye_bezel prints at the origin
         const [lid, bezel] = await Promise.all([part("bay_lid", 0x202020), part("eye_bezel", 0xc9a227)]);
         if (lid) { lid.scale.z = -1; lid.position.z = g.lid_z ?? 0; front.local.add(lid); }
-        if (bezel) { bezel.position.set(g.window_x, g.window_y, g.eye_z ?? g.thick); front.local.add(bezel); }
+        const ex = g.eye_x ?? g.window_x, ey = g.eye_y ?? g.window_y;  // the eye's middle (older builds: the cover's)
+        if (bezel) { bezel.position.set(ex, ey, g.eye_z ?? g.thick); front.local.add(bezel); }
         // the display behind the window, drawn as an eye looking out
         const eye = new THREE.Group();
-        eye.position.set(g.window_x, g.window_y, (g.screen_z ?? g.thick) - 0.5);
+        eye.position.set(ex, ey, (g.screen_z ?? g.thick) - 0.5);
         const r = (g.eye_d ?? 40) / 2 + 1;
         const disc = (rad: number, color: number, z: number) => {
           const m = new THREE.Mesh(new THREE.CircleGeometry(rad, 64), new THREE.MeshBasicMaterial({ color }));
           m.position.z = z;
           eye.add(m);
         };
-        disc(r, 0x10131c, 0);
-        disc(r * 0.62, 0x2f6fd0, 0.05);
-        disc(r * 0.5, 0x5fa8ff, 0.1);
-        disc(r * 0.26, 0x050608, 0.15);
+        // as the firmware draws it (the card's colours): a cream white, a periwinkle iris about 13 mm across, an indigo pupil
+        disc(r, 0xe2ded6, 0);
+        disc(6.8, 0x293570, 0.05);
+        disc(6.3, 0x526acc, 0.1);
+        disc(2.5, 0x161230, 0.15);
         front.local.add(eye);
       }
       front.local.add(cover);
@@ -405,7 +407,7 @@
     <p class="meta mono">
       {w} × {h} × {t} mm{box.capacity ? ` · holds ${box.capacity} sleeved cards in two stacks` : ""} · this deck: {box.cards}
       ({box.counted.deck} deck{box.counted.tokens ? ` + ${box.counted.tokens} tokens` : ""}{box.counted.extra ? ` + ${box.counted.extra} extra` : ""}){box.counted.commander ? " + commander in a hard sleeve in the cover" : ""}{box.backCard ? ` + ${box.backCard} in the back cover` : box.backInsert ? " + a printed card in the back cover" : box.geometry?.back_display ? " · a hard sleeve in the back cover for any card" : ""}
-      {#if box.geometry?.robot}· animatronic: a servo-driven hinge in the spine, an electronics bay in the cover behind a {box.geometry.eye_d} mm round display (the eye){:else}· {box.geometry?.magnets ?? 4} magnet pairs {box.magnet[0]}×{box.magnet[1]} mm · hinge pins: pipe cleaners{/if}{hasBoxes ? " · two card boxes inside, open toward the spine" : ""}
+      {#if box.geometry?.robot}· animatronic: a servo-driven hinge in the spine, an electronics bay in the cover behind a 1.47" screen, seen through {box.geometry.eye_w ? `a ${box.geometry.eye_w} × ${box.geometry.eye_h} mm almond (the eye)` : "a round window (the eye)"}{:else}· {box.geometry?.magnets ?? 4} magnet pairs {box.magnet[0]}×{box.magnet[1]} mm · hinge pins: pipe cleaners{/if}{hasBoxes ? " · two card boxes inside, open toward the spine" : ""}
     </p>
     <button class="btn quiet" onclick={toggleFull} aria-pressed={isFull} title={isFull ? "Leave fullscreen (Esc)" : "Fill the screen"}>
       {isFull ? "Exit fullscreen" : "Fullscreen"}

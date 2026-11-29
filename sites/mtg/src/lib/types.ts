@@ -241,4 +241,5 @@ export interface BoxGeometry {
   boxes?: number; box_len?: number; box_dy?: number; seam_z?: number; cover_up?: number;
   // robot (robot.scad): one servo hinge opening open_deg; the bay's lid top, the bezel's seat, the display's face (z)
   robot?: number; eye_d?: number; bay_depth?: number; open_deg?: number; lid_z?: number; eye_z?: number; screen_z?: number;
+  eye_x?: number; eye_y?: number; eye_w?: number; eye_h?: number; // the almond window's middle and size
 }
