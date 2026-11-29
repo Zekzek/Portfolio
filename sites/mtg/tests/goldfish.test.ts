@@ -639,6 +639,85 @@ describe("goldfish at a table", () => {
     expect(me.hand.map((c) => c.name)).toEqual(["Sliver Legion"]);
   });
 
+  it("a Saga goes chapter by chapter, and Fable transforms at the last", () => {
+    cards["Fable of the Mirror-Breaker"] = card("Fable of the Mirror-Breaker", "Enchantment — Saga // Enchantment Creature — Goblin Shaman", "", { mana_cost: "{2}{R}", cmc: 3 });
+    scripts["Fable of the Mirror-Breaker"] = "Name:Fable of the Mirror-Breaker\nManaCost:2 R\nTypes:Enchantment Saga\nK:Chapter:3:DBToken,DBDiscard,DBTransform\nSVar:DBToken:DB$ Token | TokenScript$ r_2_2_goblin_shaman\nSVar:DBDiscard:DB$ Discard | Defined$ You | NumCards$ 2 | Optional$ True | Mode$ TgtChoose | RememberDiscarded$ True | SubAbility$ DBDraw\nSVar:DBDraw:DB$ Draw | NumCards$ Y\nSVar:DBTransform:DB$ ChangeZone | Origin$ Battlefield | Destination$ Exile | RememberChanged$ True | SubAbility$ DBReturn\nSVar:DBReturn:DB$ ChangeZone | Defined$ Remembered | Origin$ Exile | Destination$ Battlefield | Transformed$ True\nAlternateMode:DoubleFaced\nALTERNATE\nName:Reflection of Kiki-Jiki\nManaCost:no cost\nTypes:Enchantment Creature Goblin Shaman\nPT:2/2";
+    const t = new Table(true);
+    const me = new Player(deck("Bears", [["Forest", 99]]), cards, 1, scripts, { table: t });
+    t.players.push(me);
+    put(me, "Fable of the Mirror-Breaker", 2101);
+    const fable = me.bf.find((p) => p.card.name === "Fable of the Mirror-Breaker")!;
+    expect(me.bf.some((p) => p.card.name === "Goblin token")).toBe(true);
+    raw(me).takeTurn(2);
+    raw(me).takeTurn(3);
+    expect(fable.card.name).toBe("Reflection of Kiki-Jiki");
+    expect(me.bf.includes(fable)).toBe(true);
+    expect(raw(me).isCreature(fable)).toBe(true);
+  });
+
+  it("poison: ten counters and a player is out", () => {
+    scripts["Virulent Sliver"] = "Name:Virulent Sliver\nManaCost:G\nTypes:Creature Sliver\nPT:1/1\nS:Mode$ Continuous | Affected$ Creature.Sliver | AddKeyword$ Poisonous:1";
+    cards["Virulent Sliver"] = card("Virulent Sliver", "Creature — Sliver", "", { mana_cost: "{G}", cmc: 1, power: "1", toughness: "1" });
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    put(me, "Virulent Sliver", 2201);
+    opp.poison = 9;
+    raw(me).tableCombat();
+    t.sweep();
+    expect(opp.alive).toBe(false);
+    expect(t.out[0].how).toBe("poison");
+  });
+
+  it("Root Sliver keeps Sliver spells from being countered; Bontu's Monument drains on creature spells", () => {
+    scripts["Root Sliver"] = "Name:Root Sliver\nManaCost:3 G\nTypes:Creature Sliver\nPT:4/2\nR:Event$ Counter | ValidSA$ Spell.Sliver | Layer$ CantHappen | ActiveZones$ Battlefield";
+    cards["Root Sliver"] = card("Root Sliver", "Creature — Sliver", "", { mana_cost: "{3}{G}", cmc: 4, power: "4", toughness: "2" });
+    scripts["Bontu's Monument"] = "Name:Bontu's Monument\nManaCost:3\nTypes:Legendary Artifact\nT:Mode$ SpellCast | ValidCard$ Creature | ValidActivatingPlayer$ You | Execute$ TrigDrain | TriggerZones$ Battlefield\nSVar:TrigDrain:DB$ LoseLife | Defined$ Player.Opponent | LifeAmount$ 1";
+    cards["Bontu's Monument"] = card("Bontu's Monument", "Legendary Artifact", "", { mana_cost: "{3}", cmc: 3 });
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), ctl = mk(t, "Control", 1);
+    ctl.policy = { ...DEFAULT_POLICY, counterMin: 0 };
+    for (let i = 0; i < 2; i++) put(ctl, "Island", 2300 + i);
+    ctl.hand.push(gc("Counterspell", 2310));
+    put(me, "Root Sliver", 2320);
+    put(me, "Bontu's Monument", 2321);
+    for (let i = 0; i < 2; i++) put(me, "Forest", 2330 + i);
+    const s = gc("Muscle Sliver", 2340);
+    me.hand.push(s);
+    raw(me).cast(s, false, { generic: 1, pips: [["G"]], x: 0 }, 0, []);
+    expect(ctl.hand.length).toBe(1); // not countered
+    expect(me.bf.some((p) => p.card.name === "Muscle Sliver")).toBe(true);
+    expect(ctl.life).toBe(39);
+  });
+
+  it("static abilities as written: anthems, colour lords, conditions, costs both ways, goad", () => {
+    const add = (name: string, type: string, script: string, extra: Partial<Card> = {}) => { cards[name] = card(name, type, "", extra); scripts[name] = `Name:${name}\nManaCost:1\nTypes:${type.replace(" —", "")}\n${script}`; };
+    add("Glorious Anthem", "Enchantment", "S:Mode$ Continuous | Affected$ Creature.YouCtrl | AddPower$ 1 | AddToughness$ 1");
+    add("Honor of the Pure", "Enchantment", "S:Mode$ Continuous | Affected$ Creature.White+YouCtrl | AddPower$ 1 | AddToughness$ 1");
+    add("Bloodghast", "Creature — Vampire Spirit", "PT:2/1\nS:Mode$ Continuous | AffectedDefined$ Self | AddKeyword$ Haste | CheckSVar$ X | SVarCompare$ LE10\nSVar:X:PlayerCountOpponents$LowestLifeTotal", { power: "2", toughness: "1" });
+    add("Grand Arbiter Augustin IV", "Legendary Creature — Human Advisor", "PT:2/3\nS:Mode$ ReduceCost | ValidCard$ Card.White | Type$ Spell | Activator$ You | Amount$ 1\nS:Mode$ RaiseCost | Activator$ Opponent | Type$ Spell | Amount$ 1", { power: "2", toughness: "3" });
+    add("Koloth, Tribble Hunter", "Legendary Creature — Klingon", "PT:3/3\nS:Mode$ Continuous | Affected$ Tribble | AddPower$ 1 | Goad$ True", { power: "3", toughness: "3" });
+    cards["Elite Vanguard"] = card("Elite Vanguard", "Creature — Human Soldier", "", { mana_cost: "{W}", cmc: 1, power: "2", toughness: "1", colors: ["W"] });
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const bear = put(me, "Grizzly Bears", 2401);
+    const knight = put(me, "Elite Vanguard", 2402);
+    put(me, "Glorious Anthem", 2403);
+    put(me, "Honor of the Pure", 2404);
+    expect([raw(me).powerOf(bear), raw(me).toughnessOf(bear)]).toEqual([3, 3]);
+    expect([raw(me).powerOf(knight), raw(me).toughnessOf(knight)]).toEqual([4, 3]);
+    const ghast = put(me, "Bloodghast", 2405);
+    expect(raw(me).has(ghast, "Haste")).toBe(false);
+    opp.loseLife(31, me, "burn");
+    expect(raw(me).has(ghast, "Haste")).toBe(true);
+    put(opp, "Grand Arbiter Augustin IV", 2406);
+    expect(raw(me).costOf(gc("Grizzly Bears", 2407)).generic).toBe(2); // {1}{G} + 1
+    expect(raw(opp).costOf(gc("Elite Vanguard", 2408)).generic).toBe(0); // {W} - 1, never below 0
+    put(opp, "Koloth, Tribble Hunter", 2409);
+    const tribble = raw(me).token("creature", "Tribble", 1, 1);
+    expect(raw(me).powerOf(tribble)).toBe(3); // 1 + Koloth's +1 + our Anthem
+    expect(raw(me).goaders(tribble)).toEqual([opp]);
+  });
+
   it("an extra turn is taken right after the turn it was cast in", () => {
     const t = new Table(true);
     const me = new Player(deck("Bears", [["Forest", 99]]), cards, 1, scripts, { table: t });

@@ -139,9 +139,17 @@ function feasible(sources: Source[], cost: Cost, creature: boolean): { abilities
 export function pay(sources: Source[], cost: Cost, creature = false): Payment | null {
   const flat = { ...cost, x: 0 };
   if (!feasible(sources, flat, creature)) return null;
-  let chosen = [...sources];
-  // Try dropping sources, most valuable first; floating mana is dropped last (so it gets used).
-  const order = [...sources].sort((a, b) => (b.floating ? -1e9 : b.keep) - (a.floating ? -1e9 : a.keep));
+  // The fewest of the least valuable sources that pay (floating mana first): more sources never pay less, so the
+  // shortest such prefix is found by halves. Then drop what that prefix doesn't need, most valuable first.
+  const cheap = [...sources].sort((a, b) => (a.floating ? -1e9 : a.keep) - (b.floating ? -1e9 : b.keep));
+  let lo = 0, hi = cheap.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (feasible(cheap.slice(0, mid), flat, creature)) hi = mid;
+    else lo = mid + 1;
+  }
+  let chosen = cheap.slice(0, lo);
+  const order = [...chosen].sort((a, b) => (b.floating ? -1e9 : b.keep) - (a.floating ? -1e9 : a.keep));
   for (const s of order) {
     const without = chosen.filter((c) => c !== s);
     if (feasible(without, flat, creature)) chosen = without;

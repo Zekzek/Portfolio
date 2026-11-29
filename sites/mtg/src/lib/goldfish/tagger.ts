@@ -37,7 +37,7 @@ export type Effect =
   | { k: "treasure"; n: Amount; tapped?: boolean }
   | { k: "gold"; n: Amount }
   | { k: "mana"; n: Amount } // add mana of any colour (floating)
-  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean; kw?: string[] }
+  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean; kw?: string[]; each?: boolean; cantBlock?: boolean } // each: every player gets them (Koloth)
   | { k: "landFromHand" }
   | { k: "bounceLand" }
   | { k: "mill"; n: number }
@@ -73,6 +73,12 @@ export type Effect =
   | { k: "fog" } // prevent all combat damage this turn
   | { k: "discover"; n: number } // exile until a nonland card with mana value n or less; cast it free
   | { k: "extraTurn" } // take an extra turn after this one
+  | { k: "impulse"; n: number } // exile the top n cards; we may play them this turn
+  | { k: "extraLandDrop" } // an additional land this turn
+  | { k: "loot"; n: number } // discard up to n cards we don't want, then draw that many (Fable chapter II)
+  | { k: "transform" } // a Saga becomes its back face (Fable: Reflection of Kiki-Jiki)
+  | { k: "untap"; who: "all" | "others" | "self"; first?: boolean } // untap our creatures (all, all but this one, or this one)
+  | { k: "extraCombat"; first?: boolean } // an additional combat phase after this one (first: only from the first combat)
   | { k: "faceDamage"; n: Amount; who: "defender" | "each" }; // damage to the player being attacked (Hellrider), or to each opponent
 
 /** What a removal spell can hit. */
@@ -82,6 +88,31 @@ export interface TargetSpec {
   permanents?: boolean; // false: players only
   not?: string[]; // "Black", "Land", "Creature"
   opp?: boolean; // an opponent's only
+}
+
+/** A trigger exactly as the card's Forge script writes it: the event (Mode) and its filters (ValidCard, Origin,
+ *  Destination, ValidPlayer, ...), matched by the engine against what happens in the game. `effects` is what it does. */
+export interface GenTrigger {
+  mode: string;
+  p: Record<string, string>;
+  effects: Effect[];
+  label: string;
+  limit?: number; // at most this many times each turn ("the first or second time each turn")
+  svars: Record<string, string>; // the card's SVars, for conditions (IsPresent, CheckSVar)
+}
+
+/** A static ability exactly as the card's Forge script writes it (Mode, Affected, AddPower, AddKeyword, conditions...),
+ *  applied by the engine to whatever it reaches. Granted abilities are read ahead: triggers (AddTrigger), static
+ *  abilities (AddStaticAbility), and the mana and regeneration abilities it gives (AddAbility). */
+export interface GenStatic {
+  mode: string;
+  p: Record<string, string>;
+  svars: Record<string, string>;
+  label: string;
+  grantTriggers?: GenTrigger[];
+  grantStatics?: GenStatic[];
+  grantMana?: boolean; // "{T}: Add one mana of any color" (Gemhide Sliver)
+  grantRegen?: Cost; // "{B}: Regenerate this permanent" (Sedge Sliver)
 }
 
 /** A trigger on something another player (or any player) does: "whenever an opponent casts a spell",
@@ -127,6 +158,7 @@ export interface Activated {
   sacSelf: boolean;
   effects: Effect[];
   sacCreature?: boolean; // costs sacrificing a creature (Perilous Forays)
+  sacTreasure?: boolean; // costs sacrificing a Treasure (Professional Face-Breaker)
   level?: number; // a Class level this unlocks
 }
 
@@ -189,7 +221,7 @@ export interface Model {
   delve?: boolean;
   dies?: Effect[]; // when it dies (Yavimaya Elder, Viridian Emissary)
   lifeGained?: Effect[]; // whenever you gain life (Amalia)
-  castTriggers?: { color?: Color | "chosen"; effects: Effect[] }[]; // whenever you cast a (white, chosen-colour) spell
+  castTriggers?: { color?: Color | "chosen"; creature?: boolean; subtype?: string; effects: Effect[] }[]; // whenever you cast a (white, chosen-colour, creature, chosen-type) spell
   lifelink?: boolean;
   landToYard?: Effect[]; // whenever land cards are put into your graveyard (The Gitrog Monster)
   // An adventure or omen card's instant/sorcery half, cast instead of the permanent (then exiled, or shuffled back).
@@ -225,6 +257,13 @@ export interface Model {
   preventOthers?: boolean; // damage to our other creatures becomes +1/+1 counters (Vigor)
   cantBlock?: boolean;
   buybackSacLand?: boolean; // Buyback: sacrifice a land (Constant Mists)
+  // Read from a Forge script: its triggers run through the engine's event bus (generic), not the slots above, which
+  // then only describe the card (tags, values, choices). staticFx: slot effects that come from keywords or static
+  // abilities rather than triggers (a Saga's chapter I, an Equipment's granted trigger), still run from the slots.
+  generic?: boolean;
+  triggers?: GenTrigger[];
+  staticFx?: { etb?: Effect[]; equippedAttack?: Effect[]; equippedHit?: Effect[] };
+  statics?: GenStatic[]; // its static abilities on the battlefield, applied by the engine (lords, Equipment, costs, can't block)
   sacAtEnd?: boolean; // sacrificed at the beginning of the end step (Ball Lightning)
   landsAnyColor?: boolean; // our lands tap for any colour (Chromatic Lantern)
   attackUnblockable?: boolean; // whenever we attack, one attacker can't be blocked and returns to hand at the end step (Alora)
@@ -235,6 +274,19 @@ export interface Model {
   grantMana?: string[]; // our creatures of these types tap for one mana of any colour (Gemhide Sliver)
   grantEtb?: { affected: string; effects: Effect[] }[]; // our creatures of a type get "when this enters, ..." (Constricting Sliver)
   regen?: { affected?: string; cost: Cost }[]; // "{B}: Regenerate" for itself, or for our creatures of a type (Sedge Sliver)
+  goad?: { affected: string; oppOnly?: boolean; powerBelow?: boolean }; // creatures it goads (Koloth: Tribbles; Baeloth: opponents' smaller ones)
+  exert?: Effect[]; // may be exerted as it attacks, for this (Combat Celebrant)
+  noRepeatTarget?: boolean; // can't attack a player it already attacked this turn (Port Razer)
+  commanderImpulse?: boolean; // our commanders exile the top card at upkeep, get +X/+0, and we may play it (Tavern Brawler)
+  chapters?: Effect[][]; // a Saga's chapters II and on, one per turn (chapter I is its etb)
+  back?: Model; // a double-faced card's back face (what a Saga transforms into)
+  equippedHit?: Effect[]; // Equipment: whenever the equipped creature deals combat damage to a player ("damage" = how much)
+  protectsType?: string; // our spells of this type can't be countered (Root Sliver)
+  maxAttackers?: number; // no more than this many creatures attack each combat (Silent Arbiter)
+  maxBlockers?: number;
+  grantLifelink?: string; // creatures of this type gain life for the damage they deal (Essence Sliver)
+  grantDamaged?: { affected: string; effects: Effect[] }[]; // our creatures of a type get "whenever this is dealt damage" (Spiteful Sliver)
+  hasteIfOppLife?: number; // has haste while an opponent is at this much life or less (Bloodghast)
 }
 
 const KEYWORDS = ["Flying", "Reach", "Trample", "Menace", "Vigilance", "Deathtouch", "First Strike", "Double Strike", "Indestructible", "Hexproof", "Shroud", "Lifelink", "Haste", "Defender"];

@@ -3,7 +3,7 @@
 // when it triggers, so this is exact where the oracle-text reader had to guess. Whatever isn't recognised is
 // listed in `ignored`, and anything the script doesn't cover falls back to the oracle-text model.
 import { ANY, costValue, type Color, type Cost, type ManaAbility } from "./mana.ts";
-import { BASIC_TYPES, combatKeywords, type Activated, type Amount, type CardFilter, type Effect, type EntersTapped, type LandFilter, type LandModel, type Model, type Opp, type Pump, type Reducer, type TableTrigger, type TargetSpec } from "./tagger.ts";
+import { BASIC_TYPES, combatKeywords, type Activated, type Amount, type CardFilter, type Effect, type EntersTapped, type GenStatic, type GenTrigger, type LandFilter, type LandModel, type Model, type Opp, type Pump, type Reducer, type TableTrigger, type TargetSpec } from "./tagger.ts";
 
 type Params = Record<string, string>;
 
@@ -18,6 +18,7 @@ interface Face {
   replacements: Params[];
   svars: Record<string, string>;
   loyalty?: string;
+  pt?: string;
 }
 
 const COLORS: Color[] = ["W", "U", "B", "R", "G"];
@@ -53,6 +54,7 @@ export function parseScript(text: string): { faces: Face[]; mode: string | null 
       switch (key) {
         case "Name": f.name = value; break;
         case "Loyalty": f.loyalty = value; break;
+        case "PT": f.pt = value; break;
         case "ManaCost": f.manaCost = value; break;
         case "Types": f.types = value.split(" "); break;
         case "K": f.keywords.push(value); break;
@@ -74,10 +76,10 @@ export function parseScript(text: string): { faces: Face[]; mode: string | null 
 }
 
 /** A Forge cost ("2 G T Sac<1/CARDNAME> PayLife<1>") split into mana and the rest. */
-export function forgeCost(text: string | undefined): { mana: Cost; tap: boolean; sacSelf: boolean; sacLand: boolean; sacCreature: boolean; discard: number; life: number; other: boolean } {
+export function forgeCost(text: string | undefined): { mana: Cost; tap: boolean; sacSelf: boolean; sacLand: boolean; sacCreature: boolean; sacTreasure: boolean; discard: number; life: number; other: boolean } {
   const mana: Cost = { generic: 0, pips: [], x: 0 };
   // other: a cost the simulator can't pay (sacrifice three Treasures, exert, tap untapped creatures...).
-  const out = { mana, tap: false, sacSelf: false, sacLand: false, sacCreature: false, discard: 0, life: 0, other: false };
+  const out = { mana, tap: false, sacSelf: false, sacLand: false, sacCreature: false, sacTreasure: false, discard: 0, life: 0, other: false };
   for (const tok of (text ?? "").split(" ").filter(Boolean)) {
     if (tok === "T") out.tap = true;
     else if (/^\d+$/.test(tok)) mana.generic += Number(tok);
@@ -85,6 +87,7 @@ export function forgeCost(text: string | undefined): { mana: Cost; tap: boolean;
     else if (/^Sac<1\/(CARDNAME|NICKNAME)/.test(tok)) out.sacSelf = true;
     else if (/^Sac<1\/Land/.test(tok)) out.sacLand = true;
     else if (/^Sac<1\/Creature/.test(tok)) out.sacCreature = true;
+    else if (/^Sac<1\/Treasure>$/.test(tok)) out.sacTreasure = true;
     else if (/^Discard<(\d+)/.test(tok)) out.discard += Number(/^Discard<(\d+)/.exec(tok)![1]);
     else if (/^PayLife<(\d+)>/.test(tok)) out.life += Number(/^PayLife<(\d+)>/.exec(tok)![1]);
     else if (/^[WUBRGC]+$/.test(tok) || /^[WUBRG]P$/.test(tok) || /^2[WUBRG]$/.test(tok)) {
@@ -139,6 +142,7 @@ function amount(v: string | undefined, face: Face, fallback = 1): Amount {
   const sv = face.svars[v];
   if (sv && /^Count\$(Valid|ValidHand|ValidGraveyard) /.test(sv)) return sv;
   if (sv && /^TriggerCount\$DamageAmount/.test(sv)) return "power";
+  if (sv && /LifeTotal\/HalfUp/.test(sv)) return "halfLife";
   if (sv && /^Number\$(\d+)/.test(sv)) return Number(/^Number\$(\d+)/.exec(sv)![1]);
   return `?${v}`;
 }
@@ -155,7 +159,7 @@ function token(script: string, n: Amount, tapped: boolean): Effect | null {
     const words = script.split("_").slice(3).filter((w) => !["flying", "deathtouch", "haste", "noblock", "vigilance", "trample", "lifelink", "reach", "menace", "sac", "a", "e"].includes(w));
     const type = (words[0] ?? "creature").replace(/^./, (c) => c.toUpperCase());
     const kw = combatKeywords(script.split("_").slice(3).map((w) => w.replace(/^./, (c) => c.toUpperCase())));
-    return { k: "token", n, power: Number(m[1]), toughness: Number(m[2]), type, tapped, ...(kw.length ? { kw } : {}) };
+    return { k: "token", n, power: Number(m[1]), toughness: Number(m[2]), type, tapped, ...(kw.length ? { kw } : {}), ...(script.split("_").includes("noblock") ? { cantBlock: true } : {}) };
   }
   return null;
 }
@@ -223,7 +227,7 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
   const targetsOthers = p.ValidTgts && !/^(You|Player\.You|Creature\.YouCtrl|Land\.YouCtrl|Card\.YouOwn)/.test(p.ValidTgts);
   // Life loss and damage for every opponent, or for the player being attacked (only matters at a table).
   if (api === "LoseLife" && /Opponent/.test(p.Defined ?? "")) { out.effects.push({ k: "drain", n: amount(p.LifeAmount, face) }); return out; }
-  if (api === "LoseLife" && /TriggeredDefend/.test(p.Defined ?? "")) { out.effects.push({ k: "faceDamage", n: amount(p.LifeAmount, face), who: "defender" }); return out; }
+  if (api === "LoseLife" && /TriggeredDefend|TriggeredTarget/.test(p.Defined ?? "")) { out.effects.push({ k: "faceDamage", n: amount(p.LifeAmount, face), who: "defender" }); return out; }
   if (api === "LoseLife" && /^(Player|Opponent)/.test(p.ValidTgts ?? "")) { out.effects.push({ k: "drain", n: amount(p.LifeAmount, face), target: true }); return out; }
   // Counters: +1/+1 or loyalty on itself, or +1/+1 on each of our creatures. (Conditional ones, like Grist's, aren't.)
   if (api === "PutCounter" && /^(Self|Card\.Self)$/.test(p.Defined ?? "") && /^(P1P1|LOYALTY)$/.test(p.CounterType ?? "")) {
@@ -307,6 +311,12 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
         out.effects.push({ k: "regrow", types: spec.map((x) => (x === "Card" ? "Permanent" : x)), dest: dest === "Hand" ? "hand" : "battlefield", ...(/Hand/.test(origin) ? { fromHand: true } : {}), ...(/cmcLEX/.test(ct) ? { maxMv: "lands" as const } : {}), ...(n ? { counters: n } : {}) });
         break;
       }
+      // A Saga's last chapter: exile it and return it transformed (Fable of the Mirror-Breaker).
+      if (origin === "Battlefield" && dest === "Exile" && !p.ValidTgts && /Transformed\$ True/.test(face.svars[p.SubAbility ?? ""] ?? "")) {
+        out.effects.push({ k: "transform" });
+        if (p.SubAbility) seen.add(p.SubAbility);
+        return out;
+      }
       // The card that died goes to the bottom of the library (Zask).
       if (origin === "Graveyard" && dest === "Library" && /^Triggered/.test(p.Defined ?? "") && p.LibraryPosition === "-1") { out.effects.push({ k: "tuck" }); break; }
       if (origin === "Library" && dest === "Battlefield" && p.GainControl === "True" && /Opponent/.test(p.ValidTgts ?? "") && ct === "Artifact") {
@@ -354,16 +364,52 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
       if (Object.keys(p).some((k) => /^Condition/.test(k))) break; // Hit the Mother Lode's leftover Treasures
       const t = token(p.TokenScript ?? "", amount(p.TokenAmount, face), p.TokenTapped === "True");
       if (t && t.k === "token" && p.TokenAttacking === "True") t.attacking = true;
+      if (t && t.k === "token" && p.TokenOwner === "Player") t.each = true;
       if (t) out.effects.push(t);
       else if (!/food|clue|blood/.test(p.TokenScript ?? "")) out.ignored.push(desc);
       break;
     }
     case "Draw": out.effects.push({ k: "draw", n: amount(p.NumCards, face) }); break;
     case "Discover": out.effects.push({ k: "discover", n: Number(p.Num ?? 0) || 0 }); break;
+    case "Dig": {
+      const sub = peek(p, face);
+      const mayPlay = sub.$api === "Effect" && (sub.StaticAbilities ?? "").split(",").some((k) => /MayPlay\$ True/.test(face.svars[k] ?? ""));
+      if (p.DestinationZone === "Exile" && mayPlay && (!p.Defined || p.Defined === "You")) out.effects.push({ k: "impulse", n: Number(p.DigNum ?? 1) || 1 });
+      else out.ignored.push(desc);
+      break;
+    }
+    case "Effect": {
+      // Part of "you may play it this turn" (above), or an extra land drop (Sword of Forge and Frontier).
+      const st = (p.StaticAbilities ?? "").split(",").map((k) => face.svars[k] ?? "");
+      if (st.some((x) => /AdjustLandPlays\$ 1/.test(x))) out.effects.push({ k: "extraLandDrop" });
+      else if (!st.some((x) => /MayPlay\$ True|CantBlockBy/.test(x))) out.ignored.push(desc);
+      break;
+    }
+    case "UntapAll":
+      if (/^Creature\.YouCtrl/.test(p.ValidCards ?? "")) out.effects.push({ k: "untap", who: /StrictlyOther|Other/.test(p.ValidCards!) ? "others" : "all" });
+      else out.ignored.push(desc);
+      break;
+    case "Untap":
+      if (/^(Equipped|Self)$/.test(p.Defined ?? "")) out.effects.push({ k: "untap", who: "self" });
+      else out.ignored.push(desc);
+      break;
+    case "AddPhase":
+      if (p.ExtraPhase === "Combat") out.effects.push({ k: "extraCombat" });
+      else out.ignored.push(desc);
+      break;
     case "AddTurn": if (!p.Defined || p.Defined === "You") out.effects.push({ k: "extraTurn" }); else out.ignored.push(desc); break;
     case "Mill": out.effects.push({ k: "mill", n: Number(amount(p.NumCards, face)) || 1 }); break;
     case "Surveil": out.effects.push({ k: "surveil", n: Number(p.Amount ?? 1) || 1 }); break;
-    case "Discard": if (p.Defined === "You" || !p.Defined) out.effects.push({ k: "discard", n: Number(p.NumCards ?? 1) }); break;
+    case "Discard":
+      if (p.Optional && p.RememberDiscarded && (p.Defined === "You" || !p.Defined)) {
+        out.effects.push({ k: "loot", n: Number(p.NumCards ?? 1) });
+        if (p.SubAbility) seen.add(p.SubAbility); // the draw is part of the loot
+        const sub = peek(p, face);
+        if (sub.SubAbility) seen.add(sub.SubAbility);
+        return out;
+      }
+      if (p.Defined === "You" || !p.Defined) out.effects.push({ k: "discard", n: Number(p.NumCards ?? 1) });
+      break;
     case "GenericChoice": {
       // Pick Treasure when it's offered (Tireless Provisioner), else the first choice.
       const choices = (p.Choices ?? "").split(",");
@@ -571,7 +617,7 @@ function landModel(face: Face, produced: Color[]): LandModel {
 
 /** Where a trigger goes in the model, or null when the simulator has no such moment. */
 function triggerSlot(t: Params): keyof Model | null {
-  const self = t.ValidCard === "Card.Self";
+  const self = t.ValidCard === "Card.Self" || (t.Mode === "Attacks" && t.ValidCard === "Creature.Self");
   switch (t.Mode) {
     case "ChangesZone":
       if (t.Destination !== "Battlefield") return null;
@@ -597,7 +643,7 @@ function triggerSlot(t: Params): keyof Model | null {
     case "DamageDone":
       if (t.CombatDamage !== "True" || !/Player/.test(t.ValidTarget ?? "")) return null;
       if (t.ValidSource === "Card.Self") return "combatDamage";
-      if (t.ValidSource === "Creature.EquippedBy") return "equippedAttack"; // nothing blocks, so it hits whenever it attacks
+      if (t.ValidSource === "Creature.EquippedBy") return "equippedHit";
       return null;
     case "DamageDoneOnce":
       return t.CombatDamage === "True" && /Creature\.YouCtrl/.test(t.ValidSource ?? "") ? "damageYou" : null;
@@ -630,6 +676,7 @@ function tableTrigger(t: Params, face: Face): TableTrigger | null {
       break;
     case "ChangesZone":
       if (vc === "Card.Self" || /Card\.Self,/.test(vc)) return null;
+      if (/attacking|blocking|IsGoaded/.test(vc)) return null; // a condition on how it died, not simulated
       if (t.Origin === "Battlefield" && t.Destination === "Graveyard" && /Creature|Permanent|Card|Land|^[A-Z][a-z]+\./.test(vc)) { on = "dies"; who = relation(vc) ?? "any"; types = typesOf(vc); break; }
       if (t.Destination === "Battlefield" && /OppCtrl/.test(vc)) { on = "enters"; who = "opponent"; types = typesOf(vc); break; }
       return null;
@@ -661,6 +708,76 @@ function tableTrigger(t: Params, face: Face): TableTrigger | null {
     ...(unlessText ? { unless: forgeCost(unlessText).mana } : {}),
     effects: r.effects, label: (t.TriggerDescription ?? t.Mode ?? "").replace(/CARDNAME|NICKNAME/g, "~"),
   };
+}
+
+/** A card's triggers as written, for the engine's event bus. Left out: the ones the engine treats as rules of
+ *  their own (a fetch land's sacrifice, Ball Lightning's end step, Alora's unblockable attacker, Bloodghast's return,
+ *  Colossal Grave-Reaver, Codie copying prepared spells, Oblivion Ring giving back, Essence Sliver). */
+function genericTriggers(face: Face): GenTrigger[] {
+  return face.triggers.map((t) => compileTrigger(t, face)).filter((t): t is GenTrigger => !!t);
+}
+
+function compileTrigger(t: Params, face: Face): GenTrigger | null {
+  const all = Object.values(face.svars).join(" ");
+  {
+    const ex = params(face.svars[t.Execute ?? ""] ?? "");
+    const vc = t.ValidCard ?? "";
+    if (t.Mode === "Phase" && t.Phase === "End of Turn" && ex.$api === "Sacrifice" && (ex.SacValid === "Self" || ex.Defined === "Self")) return null;
+    if (/AttackersDeclared/.test(t.Mode ?? "") && t.AttackingPlayer === "You" && /CantBlockBy/.test(all) && /Creature\.attacking/.test(face.svars[t.Execute ?? ""] ?? "")) return null;
+    if (t.TriggerZones === "Graveyard" && ex.$api === "ChangeZone" && ex.Origin === "Graveyard" && ex.Destination === "Battlefield") return null;
+    if (t.Mode === "ChangesZoneAll" && t.Origin === "Library" && t.Destination === "Graveyard" && /^Creature\.YouOwn/.test(t.ValidCards ?? "")) return null;
+    if (t.Mode === "SpellCast" && /prepared/i.test(vc) && /CopySpellAbility/.test(face.svars[t.Execute ?? ""] ?? "")) return null;
+    if (/ExiledWith/.test(face.svars[t.Execute ?? ""] ?? "")) return null;
+    if (t.Mode === "DamageDealtOnce" && /inZoneBattlefield/.test(t.ValidSource ?? "") && ex.$api === "GainLife") return null;
+    const r = chain(ex, face);
+    // A land's own "when it enters, sacrifice it / return a land" is how it fetches or bounces (landModel).
+    if (face.types.includes("Land") && vc === "Card.Self" && r.effects.some((e) => e.k === "fetch" || e.k === "bounceLand")) return null;
+    // "TriggerCount$DamageAmount" (read as "power") is the damage this trigger is about.
+    let effects = r.effects.map((e) => ("n" in e && e.n === "power" ? { ...e, n: "damage" } as Effect : e));
+    // "Becomes prepared if two or more creatures died this turn": a condition we can't check; leave the prepare out.
+    const cond = Object.keys(t).some((k) => /^(CheckSVar|Condition)/.test(k)) && !/IsPrepared/.test(t.CheckSVar ?? "");
+    if (cond) effects = effects.filter((e) => e.k !== "prepare");
+    const lim = /ResolvedThisTurn/.test(face.svars[t.CheckSVar ?? ""] ?? "") && /^LT(\d+)$/.exec(t.SVarCompare ?? "");
+    return {
+      mode: t.Mode ?? "", p: t, effects, svars: face.svars,
+      label: (t.TriggerDescription ?? t.Mode ?? "").replace(/CARDNAME|NICKNAME/g, "~"),
+      ...(lim ? { limit: Number(lim[1]) } : /ResolvedThisTurn/.test(all) && t.Mode === "ChangesZone" && vc !== "Card.Self" ? { limit: 2 } : {}),
+    };
+  }
+}
+
+/** A card's static abilities on the battlefield, as written. Left to the engine's own rules: the ones about players
+ *  or other zones (extra land drops, playing from the graveyard or library, hand size, cascade on the stack) and
+ *  Tavern Brawler's commanders. */
+function genericStatics(face: Face): GenStatic[] {
+  const out: GenStatic[] = [];
+  for (const s of face.statics) {
+    const g = compileStatic(s, face);
+    if (g) out.push(g);
+  }
+  return out;
+}
+
+function compileStatic(s: Params, face: Face, depth = 0): GenStatic | null {
+  if (s.AffectedZone && s.AffectedZone !== "Battlefield") return null;
+  if (s.Affected === "You" || s.Affected === "Player" || s.Affected === "Opponent") return null;
+  if (s.Mode === "Continuous" && (s.MayPlay || s.AdjustLandPlays || s.SetMaxHandSize)) return null;
+  if (s.AddTrigger && /IsCommander/.test(s.Affected ?? "")) return null;
+  const g: GenStatic = { mode: s.Mode ?? "", p: s, svars: face.svars, label: (s.Description ?? s.Mode ?? "").replace(/CARDNAME|NICKNAME/g, "~") };
+  for (const name of (s.AddTrigger ?? "").split(" & ").filter(Boolean)) {
+    const t = face.svars[name] ? compileTrigger(params(face.svars[name]), face) : null;
+    if (t) (g.grantTriggers ??= []).push(t);
+  }
+  if (depth < 2) for (const name of (s.AddStaticAbility ?? "").split(" & ").filter(Boolean)) {
+    const st = face.svars[name] ? compileStatic(params(face.svars[name]), face, depth + 1) : null;
+    if (st) (g.grantStatics ??= []).push(st);
+  }
+  for (const name of (s.AddAbility ?? "").split(" & ").filter(Boolean)) {
+    const ab = params(face.svars[name] ?? "");
+    if (ab.$api === "Mana" && /Any|Combo/.test(ab.Produced ?? "") && /(^| )T( |$)/.test(ab.Cost ?? "")) g.grantMana = true;
+    if (ab.$api === "Regenerate") g.grantRegen = forgeCost(ab.Cost).mana;
+  }
+  return g;
 }
 
 /** "Creature.Sliver+YouCtrl", "Sliver", "Card.Sliver" -> "Sliver" (or "Creature"). */
@@ -706,6 +823,15 @@ export function forgeModel(script: string, base: Model, produced: Color[] = [], 
       m.prepare = forgeFace(faceText!, prepBase, produced, opts);
     } else m.ignored.push(`prepare spell${from ? ` (${from})` : ""} not found`);
   }
+  // Double-faced cards (Fable): the back face, for when it transforms.
+  if (mode === "DoubleFaced" && faces[1]) {
+    const f = faces[1];
+    const [pw, tg] = (f.pt ?? "0/0").split("/").map((x) => Number(x) || 0);
+    const subs = f.types.filter((t) => !["Legendary", "Creature", "Artifact", "Enchantment", "Land", "Planeswalker", "Saga", "Basic", "Snow"].includes(t));
+    const backBase: Model = { ...base, name: f.name, types: f.types.filter((t) => ["Creature", "Artifact", "Enchantment", "Land", "Planeswalker"].includes(t)), subtypes: subs, power: pw, toughness: tg, backLand: null };
+    delete backBase.alt;
+    m.back = forgeFace(script.split(/^ALTERNATE\s*$/m)[1], backBase, produced, opts);
+  }
   // Adventure and omen cards: the second face is an instant or sorcery cast from hand instead of the permanent.
   if ((mode === "Adventure" || mode === "Omen") && faces[1]) {
     const f = faces[1];
@@ -738,6 +864,10 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
   delete m.affinity;
   delete m.manaCascade;
   delete m.creatureEntersLimit;
+  m.generic = true;
+  m.staticFx = {};
+  m.triggers = genericTriggers(face);
+  m.statics = genericStatics(face);
   const kw = face.keywords;
   m.haste = kw.includes("Haste");
   m.cascade = kw.includes("Cascade");
@@ -768,9 +898,14 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       if (face.svars[first]) {
         const r = chain(params(face.svars[first]), face);
         m.etb.push(...r.effects);
+        (m.staticFx!.etb ??= []).push(...r.effects);
         m.ignored.push(...r.ignored);
       }
-      if (later.length) m.ignored.push(`Saga chapters II+ (${later.join(", ")})`);
+      for (const c of later) {
+        const r = face.svars[c] ? chain(params(face.svars[c]), face) : { effects: [], ignored: [c] };
+        (m.chapters ??= []).push(r.effects);
+        m.ignored.push(...r.ignored);
+      }
     }
     const eq = /^Equip:(.+)$/.exec(k);
     if (eq) m.equip = forgeCost(eq[1].split(":")[0]).mana;
@@ -851,10 +986,10 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       const r = chain(a, face);
       if (a.$api === "Regenerate" && !a.ValidTgts) { (m.regen ??= []).push({ cost: c.mana }); continue; }
       if (c.other) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
-      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare" || (e.k === "token" && !c.sacSelf && !c.tap));
+      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare" || e.k === "impulse" || (e.k === "token" && !c.sacSelf && !c.tap));
       // A cost of tapping other creatures (Harmonized Trio) isn't simulated: leave those abilities out.
       if (/tapXType/.test(a.Cost ?? "")) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
-      if (useful && !r.hold) m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, effects: r.effects });
+      if (useful && !r.hold) m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, ...(c.sacTreasure ? { sacTreasure: true } : {}), effects: r.effects });
       else m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"));
     }
   }
@@ -890,6 +1025,12 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     if ((t.Mode === "SpellCast" || t.Mode === "SpellCastOrCopy") && !/Instant,Sorcery/.test(t.ValidCard ?? "") && (!t.ValidActivatingPlayer || t.ValidActivatingPlayer === "You")) {
       const col = /^Card\.(White|Blue|Black|Red|Green)$/.exec(t.ValidCard ?? "");
       const chosen = /^Card\.(AnyChosenColor|ChosenColor)$/.test(t.ValidCard ?? "");
+      if (/^Creature(\.ChosenType)?$/.test(t.ValidCard ?? "")) {
+        const r = chain(params(face.svars[t.Execute ?? ""] ?? ""), face);
+        (m.castTriggers ??= []).push({ creature: true, ...(/ChosenType/.test(t.ValidCard!) ? { subtype: opts.chosenType ?? "chosen" } : {}), effects: r.effects });
+        if (r.ignored.length || !r.effects.length) m.ignored.push((t.TriggerDescription ?? "").replace(/CARDNAME|NICKNAME/g, "~"));
+        continue;
+      }
       if (col || chosen || t.ValidCard === "Card") {
         const r = chain(params(face.svars[t.Execute ?? ""] ?? ""), face);
         const color = col ? ({ White: "W", Blue: "U", Black: "B", Red: "R", Green: "G" } as Record<string, Color>)[col[1]] : chosen ? "chosen" as const : undefined;
@@ -928,6 +1069,10 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       const r = chain(params(face.svars[t.Execute ?? ""] ?? ""), face);
       (m.dies ??= []).push(...r.effects);
       (m.tableTriggers ??= []).push({ on: "dies", who: "you", types: ["Creature"], other: true, effects: r.effects, label: (t.TriggerDescription ?? "").replace(/CARDNAME|NICKNAME/g, "~") });
+      continue;
+    }
+    if (t.Mode === "DamageDealtOnce" && /^(\w+)\.inZoneBattlefield$/.test(t.ValidSource ?? "") && /GainLife/.test(face.svars[t.Execute ?? ""] ?? "")) {
+      m.grantLifelink = /^(\w+)\./.exec(t.ValidSource!)![1];
       continue;
     }
     // Whenever ~ is dealt damage (Hornet Nest).
@@ -974,13 +1119,21 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     if (condition && r.effects.some((e) => e.k === "prepare")) { r.effects = r.effects.filter((e) => e.k !== "prepare"); r.ignored.push(desc); }
     // "If you control five or more lands" (Scute Mob): checked when it triggers.
     if (t.IsPresent && /^(GE|LE|EQ|GT|LT)\d+$/.test(t.PresentCompare ?? "GE1") && r.effects.length) r.effects = [{ k: "if", count: `Count$Valid ${t.IsPresent}`, cmp: t.PresentCompare ?? "GE1", then: r.effects }];
-    (m[slot] as Effect[]).push(...r.effects);
+    if (t.FirstAttack || t.FirstCombat) r.effects = r.effects.map((e) => (e.k === "untap" || e.k === "extraCombat" ? { ...e, first: true } : e));
+    if (!m[slot]) (m as unknown as Record<string, Effect[]>)[slot] = [];
+    (m[slot] as Effect[]).push(...(slot === "equippedHit" ? r.effects.map((e) => ("n" in e && e.n === "power" ? { ...e, n: "damage" } as Effect : e)) : r.effects));
     if (r.ignored.length || !r.effects.length) m.ignored.push(desc);
     if (slot === "creatureEnters" && /ResolvedThisTurn/.test(JSON.stringify(face.svars))) m.creatureEntersLimit = 2;
   }
 
   for (const s of face.statics) {
     const desc = (s.Description ?? s.Mode ?? "").replace(/CARDNAME|NICKNAME/g, "~");
+    if (s.Mode === "Continuous" && s.Goad === "True" && s.Affected) {
+      m.goad = { affected: affectedType(s.Affected.replace(/powerLT\w+/, "")) || "Creature", ...(/OppCtrl/.test(s.Affected) ? { oppOnly: true } : {}), ...(/powerLT/.test(s.Affected) ? { powerBelow: true } : {}) };
+      if (!s.AddPower) continue;
+    }
+    if (s.Mode === "Continuous" && s.AddTrigger && /IsCommander/.test(s.Affected ?? "") && /Mode\$ Phase \| Phase\$ Upkeep/.test(face.svars[s.AddTrigger] ?? "")) { m.commanderImpulse = true; continue; }
+    if (s.Mode === "OptionalAttackCost" && /^Exert/.test(s.Cost ?? "") && s.Trigger && face.svars[s.Trigger]) { m.exert = chain(params(face.svars[s.Trigger]), face).effects; continue; }
     if (s.Mode === "Continuous" && (s.AddAbility || s.AddTrigger || s.AddStaticAbility || /^[A-Z]\w*$/.test(s.AddPower ?? "")) && s.Affected && !s.AffectedDefined) {
       const type = affectedType(s.Affected);
       const ab = s.AddAbility ? params(face.svars[s.AddAbility] ?? "") : null;
@@ -989,6 +1142,11 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       const per = s.AddPower && face.svars[s.AddPower] ? /^(Count\$Valid \w+)(\/Minus\.1)?$/.exec(face.svars[s.AddPower]) : null;
       if (type && ab?.$api === "Mana" && /Any/.test(ab.Produced ?? "") && /(^| )T( |$)/.test(ab.Cost ?? "")) { (m.grantMana ??= []).push(type); continue; }
       if (type && ab?.$api === "Regenerate") { (m.regen ??= []).push({ affected: type, cost: forgeCost(ab.Cost).mana }); continue; }
+      if (type && (tr?.Mode === "DamageDoneOnce" || tr?.Mode === "DamageDone") && tr.ValidTarget === "Card.Self") {
+        const r = chain(params(face.svars[tr.Execute ?? ""] ?? ""), face);
+        (m.grantDamaged ??= []).push({ affected: type, effects: r.effects.map((e) => ("n" in e && e.n === "power" ? { ...e, n: "damage" } as Effect : e)) });
+        continue;
+      }
       if (type && tr?.Mode === "ChangesZone" && tr.Destination === "Battlefield" && tr.ValidCard === "Card.Self") {
         const r = chain(params(face.svars[tr.Execute ?? ""] ?? ""), face);
         (m.grantEtb ??= []).push({ affected: type, effects: r.effects });
@@ -1004,6 +1162,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     }
     if (s.Mode === "Continuous") {
       if (s.Affected === "You" && s.SetMaxHandSize === "Unlimited") { m.noMaxHand = true; continue; }
+      if (s.AffectedDefined === "Self" && s.AddKeyword === "Haste" && /LowestLifeTotal/.test(face.svars[s.CheckSVar ?? ""] ?? "") && /^LE(\d+)$/.test(s.SVarCompare ?? "")) { m.hasteIfOppLife = Number(/^LE(\d+)$/.exec(s.SVarCompare!)![1]); continue; }
       if (/^Land\.YouCtrl$/.test(s.Affected ?? "") && s.AddAbility && /Produced\$ Any/.test(face.svars[s.AddAbility] ?? "")) { m.landsAnyColor = true; continue; }
       if (s.AdjustLandPlays && s.Affected === "You") { m.extraLands += Number(s.AdjustLandPlays); continue; }
       // Insect spells from the graveyard (Zask), Forests from the graveyard (Titania).
@@ -1029,23 +1188,28 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
         if (s.AddTrigger && face.svars[s.AddTrigger]) {
           // Attack and combat-damage triggers come to the same thing here: nothing blocks.
           const t = params(face.svars[s.AddTrigger]);
-          if (t.Mode === "Attacks" || (t.Mode === "DamageDone" && t.CombatDamage === "True")) m.equippedAttack!.push(...chain(params(face.svars[t.Execute ?? ""] ?? ""), face).effects);
+          const fx = chain(params(face.svars[t.Execute ?? ""] ?? ""), face).effects;
+          if (t.Mode === "Attacks") m.equippedAttack!.push(...fx);
+          else if (t.Mode === "DamageDone" && t.CombatDamage === "True") {
+            const hit = fx.map((e) => ("n" in e && e.n === "power" ? { ...e, n: "damage" } as Effect : e));
+            (m.equippedHit ??= []).push(...hit);
+          }
           else m.ignored.push(desc);
         }
         if (s.AddKeyword) m.equipKeywords = s.AddKeyword.split(" & ");
         if (!s.AddPower && !s.AddTrigger && !s.AddKeyword) m.ignored.push(desc);
-        else if (s.AddKeyword && !/Double Strike|Haste|Lifelink/.test(s.AddKeyword)) m.ignored.push(desc);
+        else if (s.AddKeyword && !s.AddKeyword.split(" & ").every((k) => /^(Double Strike|Haste|Lifelink|Trample|Deathtouch|Flying|First Strike|Vigilance|Menace|Indestructible|Hexproof|Reach)$/.test(k))) m.ignored.push(desc);
         continue;
       }
       if (s.CharacteristicDefining === "True" && s.SetPower && /^Count\$Valid /.test(face.svars[s.SetPower] ?? "")) { m.powerFrom = face.svars[s.SetPower]; continue; }
       if (s.AffectedDefined === "Self" && s.AddPower && /^Count\$Valid /.test(face.svars[s.AddPower] ?? "")) { m.powerFrom = `+${face.svars[s.AddPower]}`; continue; }
-      const KW = /^(Double Strike|Haste|Lifelink|Flying|First Strike|Trample|Menace|Vigilance|Deathtouch|Reach|Indestructible|Hexproof|Shroud)$/;
+      const KW = /^(Double Strike|Haste|Lifelink|Flying|First Strike|Trample|Menace|Vigilance|Deathtouch|Reach|Indestructible|Hexproof|Shroud|Poisonous:\d+)$/;
       const pump = pumpOf(s) ?? (s.AddKeyword && s.AddKeyword.split(" & ").some((k) => KW.test(k)) && s.Affected && !s.AffectedDefined ? { ...pumpOf({ ...s, AddPower: "0.0001" })!, power: 0 } : null);
       if (pump) {
         if (pump.affected === "ChosenType") pump.affected = opts.chosenType ?? "ChosenType";
         if (s.AddKeyword) pump.keywords = s.AddKeyword.split(" & ");
         m.pumps!.push(pump);
-        if (s.Goad || s.AddTrigger || (s.AddKeyword && !s.AddKeyword.split(" & ").every((k) => KW.test(k)))) m.ignored.push(desc);
+        if (s.AddTrigger || (s.AddKeyword && !s.AddKeyword.split(" & ").every((k) => KW.test(k)))) m.ignored.push(desc);
         continue;
       }
       m.ignored.push(desc);
@@ -1063,7 +1227,11 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     }
     if (s.Mode === "CantBeCast" && s.ValidCard === "Permanent" && s.Caster === "You") { m.noPermanents = true; continue; }
     if (/CantAttack/.test(s.Mode ?? "") && s.ValidCard === "Card.Self" && !s.Target) { m.canAttack = false; continue; }
+    if (s.Mode === "CantAttack" && s.ValidCard === "Card.Self" && /attackedBySourceThisTurn/.test(s.Target ?? "")) { m.noRepeatTarget = true; continue; }
     if (s.Mode === "CantBlock" && s.ValidCard === "Card.Self") { m.cantBlock = true; continue; }
+    if (s.Mode === "AttackRestrict" && /^\d+$/.test(s.MaxAttackers ?? "")) { m.maxAttackers = Number(s.MaxAttackers); continue; }
+    if (s.Mode === "BlockRestrict" && /^\d+$/.test(s.MaxBlockers ?? "")) { m.maxBlockers = Number(s.MaxBlockers); continue; }
+    if (s.Mode === "Continuous" && s.AffectedDefined === "Self" && s.AddKeyword === "Haste" && /LowestLifeTotal/.test(face.svars[s.CheckSVar ?? ""] ?? "") && /^LE(\d+)$/.test(s.SVarCompare ?? "")) { m.hasteIfOppLife = Number(/^LE(\d+)$/.exec(s.SVarCompare!)![1]); continue; }
     if (s.Mode === "CantAttackUnless" && s.Target === "You" && /^\d+$/.test(s.Cost ?? "")) { m.attackTax = Number(s.Cost); continue; }
     const ev = s.Mode === "CantBlockBy" && /^Creature\.(\w+)$/.exec(s.ValidAttacker ?? "");
     if (ev && s.ValidBlocker === `Creature.non${ev[1]}`) { m.evasion = ev[1]; continue; }
@@ -1079,6 +1247,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     if (r.Event === "Moved" && /^Land\.YouCtrl/.test(r.ValidCard ?? "") && /Untap/.test(face.svars[r.ReplaceWith ?? ""] ?? "")) { m.landsUntapped = true; continue; }
     if (r.Event === "CreateToken" && r.ValidToken === "Treasure") { m.extraTreasure = true; continue; }
     if (r.Event === "Counter" && r.ValidCard === "Card.Self" && r.Layer === "CantHappen") { m.uncounterable = true; continue; }
+    if (r.Event === "Counter" && /^Spell\.(\w+)$/.test(r.ValidSA ?? "") && r.Layer === "CantHappen") { m.protectsType = /^Spell\.(\w+)$/.exec(r.ValidSA!)![1]; continue; }
     if (r.Event === "DamageDone" && r.ValidSource === "Creature.EquippedBy" && r.IsCombat && /Twice/.test(face.svars[face.svars[r.ReplaceWith ?? ""] ? "X" : ""] ?? "")) { m.doubleDamage = true; continue; }
     if (r.Event === "DamageDone" && r.ValidTarget === "Creature.EquippedBy") continue; // the Flail's downside, left out
     if (r.Event === "DamageDone" && /^Creature\.YouCtrl\+Other$/.test(r.ValidTarget ?? "") && r.PreventionEffect) { m.preventOthers = true; continue; }
