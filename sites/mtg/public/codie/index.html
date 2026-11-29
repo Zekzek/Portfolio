@@ -63,7 +63,7 @@
           <circle r="66" fill="#293570"/>
           <circle r="61" fill="var(--iris)"/>
           <circle r="24" fill="#161230"/>
-          <circle cx="-23" cy="-23" r="9" fill="#fff"/>
+          <circle cx="-26" cy="-26" r="6" fill="#b0bce8"/>
         </g>
       </g>
       <use href="#almondPath" fill="none" stroke="var(--gold)" stroke-width="4"/>
@@ -85,6 +85,22 @@
     <button data-mood="sleepy">Sleepy</button>
     <button data-mood="surprised">Surprised</button>
     <button data-mood="suspicious">Suspicious</button>
+  </div>
+</section>
+
+<section>
+  <h2>Eye mode</h2>
+  <div class="grid" id="modes">
+    <button data-mode="none" class="picked">Plain</button>
+    <button data-mode="seek">Seek</button>
+    <button data-mode="rings">Rings</button>
+    <button data-mode="sight">Sight</button>
+    <button data-mode="runes">Runes</button>
+    <button data-mode="mana">Mana</button>
+  </div>
+  <div class="row" id="seekRow" style="margin-top:8px; display:none">
+    <button data-cmd="dig">Dig</button>
+    <button data-cmd="found">Found it</button>
   </div>
 </section>
 
@@ -187,6 +203,14 @@ document.querySelectorAll("[data-mood]").forEach((b) =>
     document.querySelectorAll("[data-mood]").forEach((o) => o.classList.toggle("picked", o === b));
     send("mood " + b.dataset.mood);
     log("> mood " + b.dataset.mood);
+  }));
+
+document.querySelectorAll("[data-mode]").forEach((b) =>
+  b.addEventListener("click", () => {
+    document.querySelectorAll("[data-mode]").forEach((o) => o.classList.toggle("picked", o === b));
+    $("#seekRow").style.display = b.dataset.mode === "seek" ? "flex" : "none";
+    send("mode " + b.dataset.mode);
+    log("> mode " + b.dataset.mode);
   }));
 
 let brightTimer = null;
