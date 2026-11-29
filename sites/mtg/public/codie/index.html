@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b120c">
+<title>Codie</title>
+<style>
+  :root {
+    --bg: #1b120c; --panel: #2a1c13; --edge: #4a3222; --text: #efe6d6; --dim: #a8957c;
+    --gold: #c9a227; --iris: #2896e6; --bad: #e06040;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { padding: 16px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); max-width: 520px; margin: 0 auto;
+    -webkit-user-select: none; user-select: none; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+  h1 { font: 600 26px/1 Georgia, "Times New Roman", serif; color: var(--gold); margin: 0; letter-spacing: .5px; flex: 1; }
+  #state { font-size: 14px; color: var(--dim); }
+  #state.on { color: #7fd47f; }
+  button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--edge);
+    border-radius: 10px; padding: 12px 10px; min-height: 48px; cursor: pointer; touch-action: manipulation; }
+  button:active { background: var(--edge); }
+  button.main { background: var(--gold); color: #1b120c; border-color: var(--gold); font-weight: 600; }
+  button.picked { border-color: var(--gold); color: var(--gold); }
+  button:disabled { opacity: .4; }
+  section { margin: 16px 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1.5px; color: var(--dim); margin: 0 0 8px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  #pad { position: relative; width: 100%; aspect-ratio: 296 / 158; touch-action: none; cursor: crosshair; }
+  #pad svg { width: 100%; height: 100%; display: block; }
+  #hint { text-align: center; font-size: 13px; color: var(--dim); margin-top: 6px; }
+  input[type=range] { width: 100%; accent-color: var(--gold); height: 32px; }
+  #log { font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--dim); background: #120c08; border-radius: 8px;
+    padding: 8px 10px; height: 96px; overflow-y: auto; white-space: pre-wrap; }
+  #nobt { display: none; background: #3a1a12; border: 1px solid var(--bad); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .off section { opacity: .45; pointer-events: none; }
+</style>
+</head>
+<body class="off">
+<div id="nobt">This browser can't use Bluetooth from a web page. Use Chrome on Android (or Chrome / Edge on a PC),
+  opened over https.</div>
+
+<header>
+  <h1>Codie</h1>
+  <span id="state">not connected</span>
+  <button id="connect" class="main">Connect</button>
+</header>
+
+<section>
+  <h2>Look</h2>
+  <div id="pad">
+    <svg viewBox="-148 -79 296 158" aria-label="Drag to steer Codie's eye">
+      <defs>
+        <clipPath id="almond"><path id="almondPath"/></clipPath>
+      </defs>
+      <use href="#almondPath" fill="#e6e1d6"/>
+      <g clip-path="url(#almond)">
+        <g id="iris">
+          <circle r="66" fill="#0e3c78"/>
+          <circle r="61" fill="var(--iris)"/>
+          <circle r="24" fill="#080a14"/>
+          <circle cx="-23" cy="-23" r="9" fill="#fff"/>
+        </g>
+      </g>
+      <use href="#almondPath" fill="none" stroke="var(--gold)" stroke-width="4"/>
+    </svg>
+  </div>
+  <div id="hint">Drag on the eye to steer it. It wanders again 5 s after you let go.</div>
+  <div class="row" style="margin-top:8px">
+    <button data-cmd="blink">Blink</button>
+    <button data-cmd="idle">Wander</button>
+  </div>
+</section>
+
+<section>
+  <h2>Mood</h2>
+  <div class="grid" id="moods">
+    <button data-mood="normal" class="picked">Normal</button>
+    <button data-mood="happy">Happy</button>
+    <button data-mood="angry">Angry</button>
+    <button data-mood="sleepy">Sleepy</button>
+    <button data-mood="surprised">Surprised</button>
+    <button data-mood="suspicious">Suspicious</button>
+  </div>
+</section>
+
+<section>
+  <h2>Cover</h2>
+  <div class="row">
+    <button data-cmd="open">Open</button>
+    <button data-cmd="close">Close</button>
+  </div>
+</section>
+
+<section>
+  <h2>Brightness</h2>
+  <input id="bright" type="range" min="5" max="255" value="255">
+</section>
+
+<section>
+  <h2>Messages</h2>
+  <div id="log"></div>
+</section>
+
+<script>
+// Must match the firmware (src/link.h).
+const SERVICE = "c0d1e000-7b1f-4e2a-9c3d-7a5e0b1c2d3e";
+const COMMAND = "c0d1e001-7b1f-4e2a-9c3d-7a5e0b1c2d3e";
+const REPLY = "c0d1e002-7b1f-4e2a-9c3d-7a5e0b1c2d3e";
+
+const $ = (s) => document.querySelector(s);
+const enc = new TextEncoder(), dec = new TextDecoder();
+let device = null, command = null;
+
+function log(text) {
+  const el = $("#log");
+  el.textContent += text + "\n";
+  el.scrollTop = el.scrollHeight;
+}
+function setConnected(on) {
+  document.body.classList.toggle("off", !on);
+  $("#state").textContent = on ? "connected" : "not connected";
+  $("#state").classList.toggle("on", on);
+  $("#connect").textContent = on ? "Disconnect" : "Connect";
+}
+
+// The almond: two circles' overlap, the same shape as the firmware's (296 x 158).
+(() => {
+  const w = 296, h = 158, R = ((w / 2) ** 2 + (h / 2) ** 2) / h;
+  $("#almondPath").setAttribute("d", `M ${-w / 2} 0 A ${R} ${R} 0 0 1 ${w / 2} 0 A ${R} ${R} 0 0 1 ${-w / 2} 0 Z`);
+})();
+
+if (!navigator.bluetooth) { $("#nobt").style.display = "block"; $("#connect").disabled = true; }
+
+// ---- Sending: one Bluetooth write at a time; while dragging only the newest "look" matters ----
+let busy = false, queue = [], pendingLook = null;
+function send(text) { queue.push(text); pump(); }
+function sendLook(text) { pendingLook = text; pump(); }
+async function pump() {
+  if (busy || !command) return;
+  const text = queue.length ? queue.shift() : pendingLook;
+  if (text == null) return;
+  if (text === pendingLook) pendingLook = null;
+  busy = true;
+  try {
+    await command.writeValueWithoutResponse(enc.encode(text));
+  } catch (e) {
+    log("send failed: " + e.message);
+  }
+  busy = false;
+  pump();
+}
+
+async function connect() {
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.addEventListener("gattserverdisconnected", () => { command = null; setConnected(false); log("disconnected"); });
+    log("connecting to " + (device.name || "Codie") + "...");
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    command = await svc.getCharacteristic(COMMAND);
+    const reply = await svc.getCharacteristic(REPLY);
+    reply.addEventListener("characteristicvaluechanged", (e) => log("< " + dec.decode(e.target.value)));
+    await reply.startNotifications();
+    setConnected(true);
+    log("connected");
+    send("status");
+  } catch (e) {
+    log(e.name === "NotFoundError" ? "no device picked" : "couldn't connect: " + e.message);
+  }
+}
+
+$("#connect").addEventListener("click", () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  else connect();
+});
+
+document.querySelectorAll("[data-cmd]").forEach((b) =>
+  b.addEventListener("click", () => { send(b.dataset.cmd); log("> " + b.dataset.cmd); }));
+
+document.querySelectorAll("[data-mood]").forEach((b) =>
+  b.addEventListener("click", () => {
+    document.querySelectorAll("[data-mood]").forEach((o) => o.classList.toggle("picked", o === b));
+    send("mood " + b.dataset.mood);
+    log("> mood " + b.dataset.mood);
+  }));
+
+let brightTimer = null;
+$("#bright").addEventListener("input", (e) => {
+  clearTimeout(brightTimer);
+  brightTimer = setTimeout(() => send("bright " + e.target.value), 60);
+});
+
+// ---- The look pad: finger position -> "look x y", -1..1 each, +y up ----
+const pad = $("#pad"), iris = $("#iris");
+const MAX_X = 296 / 2 - 66 * 0.9, MAX_Y = 18;   // how far the firmware moves the iris
+let dragging = false, lastSent = 0;
+function lookAt(ev) {
+  const r = pad.getBoundingClientRect();
+  const x = Math.max(-1, Math.min(1, ((ev.clientX - r.left) / r.width) * 2 - 1));
+  const y = Math.max(-1, Math.min(1, 1 - ((ev.clientY - r.top) / r.height) * 2));
+  iris.setAttribute("transform", `translate(${x * MAX_X} ${-y * MAX_Y})`);
+  const now = performance.now();
+  if (now - lastSent > 40) { sendLook(`look ${x.toFixed(2)} ${y.toFixed(2)}`); lastSent = now; }
+}
+pad.addEventListener("pointerdown", (e) => { dragging = true; pad.setPointerCapture(e.pointerId); lookAt(e); });
+pad.addEventListener("pointermove", (e) => { if (dragging) lookAt(e); });
+pad.addEventListener("pointerup", (e) => { dragging = false; lookAt(e); });
+pad.addEventListener("pointercancel", () => { dragging = false; });
+</script>
+</body>
+</html>
