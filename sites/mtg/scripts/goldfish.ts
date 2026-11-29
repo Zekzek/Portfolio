@@ -1,10 +1,11 @@
 // Play goldfish games from the command line and write the logs as Markdown.
 //   node scripts/goldfish.ts [--decks zask,sliver] [--games 200] [--logged 10] [--turns 6] [--seed 1] [--data <dir>] [--out <dir>]
-//                            [--forge <forge_scripts.json>|none] [--engines <dir>] [--table [--opponents <dir>] [--cards <cards.json>]]
+//                            [--forge <forge_scripts.json>|none] [--engines <dir>] [--table [--opponents <dir>] [--cards <cards.json>] [--seat 1-4|rotate]]
 // Decks and cards come from the Deck Shelf server (http://127.0.0.1:8765) unless --data names a folder
 // with decks.json and cards.json (python DeckSite/build_data.py <dir>).
 // --table plays against the fixed opponents (MTG/Goldfish/opponents/*.json) instead, 20 turns by default, and
-// writes <deck>.table.md and TABLE.md. Their card data comes from MTG/DeckSite/data/cards.json (--cards).
+// writes <deck>.table.md and TABLE.md. Their card data comes from MTG/DeckSite/data/cards.json (--cards). Our seat in the
+// turn order rotates with the seed unless --seat fixes it.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Cards, Deck } from "../src/lib/types.ts";
@@ -38,6 +39,7 @@ const games = Number(args.get("games") ?? 200);
 const logged = Number(args.get("logged") ?? 10);
 const turns = Number(args.get("turns") ?? (table ? 20 : 6));
 const seed = Number(args.get("seed") ?? 1);
+const seat = !args.get("seat") || args.get("seat") === "rotate" ? "rotate" as const : Number(args.get("seat"));
 const out = args.get("out") ?? "goldfish";
 // Forge rules scripts (python DeckSite/tools/forge_scripts.py); --forge none reads oracle text only.
 const mtg = process.env.MTG_DIR ?? join(import.meta.dirname, "../../../../../OneDrive/Documents/MTG");
@@ -69,7 +71,7 @@ mkdirSync(out, { recursive: true });
 const rows = [];
 for (const deck of chosen) {
   const t0 = Date.now();
-  const results = table ? atTable(deck, cards, opponents, games, { turns, seed, scripts }) : goldfish(deck, cards, games, { turns, seed, scripts });
+  const results = table ? atTable(deck, cards, opponents, games, { turns, seed, scripts, seat }) : goldfish(deck, cards, games, { turns, seed, scripts });
   const spec = specOf(deck.id);
   writeFileSync(join(out, `${deck.id}${table ? ".table" : ""}.md`), deckReport(deck, results, logged, spec, opponents));
   rows.push({ deck, games: results, spec });

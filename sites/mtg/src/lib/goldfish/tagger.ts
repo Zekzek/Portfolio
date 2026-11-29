@@ -24,7 +24,11 @@ export interface CardFilter {
 export type Amount = number | string;
 
 /** A static +N/+0 for some of our creatures (Sliver lords, Koloth's Tribbles). */
-export interface Pump { affected: string; power: number; other: boolean; keywords?: string[]; toughness?: number; color?: Color }
+export interface Pump {
+  affected: string; power: number; other: boolean; keywords?: string[]; toughness?: number; color?: Color;
+  perCount?: string; // +1/+1 for each of these on the battlefield, less one for itself (Sliver Legion: "Count$Valid Sliver")
+  ifControl?: string; // only while we control a land of this type (Sedge Sliver: Swamp)
+}
 
 export type Effect =
   | { k: "fetch"; n: number; filter: LandFilter; dest: "battlefield" | "hand" | "split"; tapped: boolean }
@@ -33,7 +37,7 @@ export type Effect =
   | { k: "treasure"; n: Amount; tapped?: boolean }
   | { k: "gold"; n: Amount }
   | { k: "mana"; n: Amount } // add mana of any colour (floating)
-  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean }
+  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean; kw?: string[] }
   | { k: "landFromHand" }
   | { k: "bounceLand" }
   | { k: "mill"; n: number }
@@ -56,10 +60,19 @@ export type Effect =
   | { k: "rock"; n: Amount; name: string; out: Color[][] } // a mana rock token that stays (Heartwood: {T}: add R or G)
   // Interaction, used only at a table (a goldfish game holds these cards): one target permanent (or player, for
   // damage to "any target"), every creature, a spell on the stack, or each opponent's life.
-  | { k: "removal"; how: "destroy" | "exile" | "bounce" | "damage"; n?: Amount; target: TargetSpec; token?: { power: number; toughness: number; type: string }; lifeForPower?: boolean }
-  | { k: "wipe"; how: "destroy" | "shrink" | "damage" | "bounce"; n?: Amount; types: string[] } // shrink: -X/-X, X chosen (Toxic Deluge)
+  | { k: "removal"; how: "destroy" | "exile" | "bounce" | "damage"; n?: Amount; target: TargetSpec; token?: { power: number; toughness: number; type: string }; lifeForPower?: boolean; until?: boolean; noRegen?: boolean } // until: exiled until the source leaves
+  | { k: "wipe"; how: "destroy" | "shrink" | "damage" | "bounce"; n?: Amount; types: string[]; noRegen?: boolean } // shrink: -X/-X, X chosen (Toxic Deluge)
   | { k: "counter"; what: "any" | "noncreature" | "creature"; unless?: number }
-  | { k: "drain"; n: Amount } // each opponent loses n life
+  | { k: "drain"; n: Amount; target?: boolean } // each opponent (or one target player) loses n life
+  | { k: "counters"; n: Amount; who: "self" | "all"; loyalty?: boolean } // +1/+1 (or loyalty) counters on it, or on each of our creatures
+  | { k: "pump"; n: number | "double"; who: "self" | "best"; toughness?: number } // +N/+0 (or double power) until end of turn
+  | { k: "regrow"; types: string[]; dest: "hand" | "battlefield"; fromHand?: boolean; maxMv?: "lands"; counters?: number } // a card of ours back from the graveyard
+  | { k: "if"; count: string; cmp: string; then: Effect[] } // only if a count compares ("Count$Valid Land.YouCtrl", "GE5")
+  | { k: "tuck" } // the card that triggered this goes to the bottom of its owner's library (Zask)
+  | { k: "sacrifice"; what: string } // sacrifice one of our permanents of this type (the least valuable)
+  | { k: "fog" } // prevent all combat damage this turn
+  | { k: "discover"; n: number } // exile until a nonland card with mana value n or less; cast it free
+  | { k: "extraTurn" } // take an extra turn after this one
   | { k: "faceDamage"; n: Amount; who: "defender" | "each" }; // damage to the player being attacked (Hellrider), or to each opponent
 
 /** What a removal spell can hit. */
@@ -74,7 +87,7 @@ export interface TargetSpec {
 /** A trigger on something another player (or any player) does: "whenever an opponent casts a spell",
  *  "whenever a creature dies", "whenever an opponent draws a card". */
 export interface TableTrigger {
-  on: "cast" | "dies" | "enters" | "draw" | "attacked" | "damaged";
+  on: "cast" | "dies" | "enters" | "draw" | "attacked" | "damaged" | "sacrificed";
   who: "you" | "opponent" | "any"; // whose spell / creature / draw
   types?: string[]; // card types it cares about ("Creature", "Land"); empty = any
   other?: boolean; // not this card itself
@@ -198,6 +211,30 @@ export interface Model {
   selfReduce?: string; // costs {1} less for each of these on the battlefield (Blasphemous Act: "Count$Valid Creature")
   holdsExiled?: boolean; // returns what it exiled when it leaves (Oblivion Ring)
   tableTriggers?: TableTrigger[];
+  allyAttacksTypes?: string[]; // allyAttacks only for these creature types (Fumulus: Insects)
+  loyalty?: number; // a planeswalker's starting loyalty
+  loyaltyAbilities?: { cost: number; effects: Effect[]; label: string }[]; // +N / -N
+  damaged?: Effect[]; // whenever it's dealt damage ("damage" is the amount; Hornet Nest)
+  landfallIf?: { types: string[]; effects: Effect[] }[]; // whenever a land of a type enters (Titania: a Forest)
+  landTriggersTwice?: boolean; // lands entering trigger our abilities an additional time (Ancient Greenwarden)
+  graveyardLandfall?: boolean; // landfall: returns from the graveyard to the battlefield (Bloodghast)
+  reanimateMilled?: boolean; // creature cards milled: one of them onto the battlefield (Colossal Grave-Reaver)
+  castFromYard?: string[]; // creature types we may cast from our graveyard (Zask: Insects)
+  yardLandTypes?: string[]; // lands of these types playable from the graveyard (Titania: Forests)
+  sacOutlet?: { power: number; toughness: number }; // "Sacrifice a creature: ~ gets +N/+N" (Nantuko Husk)
+  preventOthers?: boolean; // damage to our other creatures becomes +1/+1 counters (Vigor)
+  cantBlock?: boolean;
+  buybackSacLand?: boolean; // Buyback: sacrifice a land (Constant Mists)
+  sacAtEnd?: boolean; // sacrificed at the beginning of the end step (Ball Lightning)
+  landsAnyColor?: boolean; // our lands tap for any colour (Chromatic Lantern)
+  attackUnblockable?: boolean; // whenever we attack, one attacker can't be blocked and returns to hand at the end step (Alora)
+  attackTax?: number; // creatures attacking us cost their controller this much each (Propaganda)
+  evasion?: string; // our creatures of this type can only be blocked by creatures of this type (Shifting Sliver)
+  noMaxHand?: boolean;
+  doubleDamage?: boolean; // Equipment: the equipped creature deals double combat damage (Inquisitor's Flail)
+  grantMana?: string[]; // our creatures of these types tap for one mana of any colour (Gemhide Sliver)
+  grantEtb?: { affected: string; effects: Effect[] }[]; // our creatures of a type get "when this enters, ..." (Constricting Sliver)
+  regen?: { affected?: string; cost: Cost }[]; // "{B}: Regenerate" for itself, or for our creatures of a type (Sedge Sliver)
 }
 
 const KEYWORDS = ["Flying", "Reach", "Trample", "Menace", "Vigilance", "Deathtouch", "First Strike", "Double Strike", "Indestructible", "Hexproof", "Shroud", "Lifelink", "Haste", "Defender"];

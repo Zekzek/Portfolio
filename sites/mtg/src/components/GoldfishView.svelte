@@ -19,6 +19,7 @@
   let mode = $state<Mode>("goldfish");
   let count = $state<Record<Mode, number>>({ goldfish: 200, table: 100 });
   let seed = $state(1);
+  let seat = $state<"rotate" | 1 | 2 | 3 | 4>("rotate");
   let data = $state<GoldfishData | null>(null);
   let error = $state("");
   let results = $state<Record<Mode, GameResult[] | null>>({ goldfish: null, table: null });
@@ -40,7 +41,7 @@
     const all = m === "table" ? { ...(data.opponentCards ?? {}), ...cards } : cards;
     try {
       for (let i = 0; i < n; i++) {
-        out.push(m === "table" ? playTable(deck, all, seed + i, data.scripts, data.opponents ?? [], TURNS.table) : new Game(deck, cards, seed + i, data.scripts).play(TURNS.goldfish));
+        out.push(m === "table" ? playTable(deck, all, seed + i, data.scripts, data.opponents ?? [], TURNS.table, seat) : new Game(deck, cards, seed + i, data.scripts).play(TURNS.goldfish));
         if (i % (m === "table" ? 5 : 10) === (m === "table" ? 4 : 9)) {
           played = i + 1;
           await new Promise((r) => setTimeout(r));
@@ -113,6 +114,14 @@
           {#each COUNTS[mode] as n (n)}<option value={n}>{n}</option>{/each}
         </select>
       </label>
+      {#if mode === "table"}
+        <label>Our seat
+          <select bind:value={seat} disabled={running}>
+            <option value="rotate">Rotating</option>
+            {#each [1, 2, 3, 4] as n (n)}<option value={n}>{["1st", "2nd", "3rd", "4th"][n - 1]}</option>{/each}
+          </select>
+        </label>
+      {/if}
       <label>Seed <input type="number" min="1" bind:value={seed} disabled={running} /></label>
       <button class="btn" disabled={running || !data}>{running ? `Playing ${played} of ${count[mode]}…` : "Play"}</button>
     </form>
@@ -139,7 +148,9 @@
           {#if ts.unfinished}<div class="tile"><span class="big">{share(ts.unfinished, ts.games)}</span><span>still going at turn {TURNS.table}</span></div>{/if}
         </div>
         <ul class="facts">
-          <li>Finishing place: {ts.places.map((c, i) => `${["1st", "2nd", "3rd", "4th"][i]} ${share(c, ts.games)}`).join(", ")}. We sit first.</li>
+          <li>Finishing place: {ts.places.map((c, i) => `${["1st", "2nd", "3rd", "4th"][i]} ${share(c, ts.games)}`).join(", ")}.</li>
+          {#if ts.bySeat.length > 1}<li>Won by our seat in the turn order: {ts.bySeat.map((x) => `${["1st", "2nd", "3rd", "4th"][x.seat - 1]} ${share(x.won, x.games)}`).join(", ")}</li>
+          {:else if ts.bySeat.length}<li>We sit {["first", "second", "third", "fourth"][ts.bySeat[0].seat - 1]} in the turn order.</li>{/if}
           {#if ts.deaths.length}<li>How we went out (share of losses): {ts.deaths.map((d) => `${d.by} by ${d.how} ${share(d.n, ts.lost || 1)}`).join(", ")}</li>{/if}
           <li>Our life at the end of the round (0 once out): {ts.life.map((l) => `T${l.turn} ${range(l.values)}`).join(", ")}</li>
         </ul>

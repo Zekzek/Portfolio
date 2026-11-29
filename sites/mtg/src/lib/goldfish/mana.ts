@@ -164,9 +164,16 @@ export function maxX(sources: Source[], cost: Cost, creature = false): number {
 /** Total mana these sources could make at once (ignoring colours). */
 export function potential(sources: Source[]): number {
   // The most generic mana a creature spell could be paid with (filters only count when something feeds them).
-  let n = 0;
-  while (n < 60 && feasible(sources, { generic: n + 1, pips: [], x: 0 }, true)) n++;
-  return n;
+  // Plain sources (no input, one mode) just add up; otherwise search, by halves (paying more is never easier).
+  const outs = sources.reduce((n, s) => n + Math.max(s.ability.out.length, s.ability.alt?.out.length ?? 0, s.ability.creatureOnly?.length ?? 0), 0);
+  if (sources.every((s) => !inputs(s.ability) && !s.ability.alt && !s.ability.creatureOnly)) return Math.min(60, outs);
+  let lo = 0, hi = Math.min(60, outs);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (feasible(sources, { generic: mid, pips: [], x: 0 }, true)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
 }
 
 /** Colours these sources can make at all. */

@@ -474,6 +474,181 @@ describe("goldfish at a table", () => {
     expect(raw(me).fight(wurm, [glissa], false)).toMatchObject({ aDies: true, bDie: [], through: 0 });
   });
 
+  const more: Record<string, [Card, string]> = {
+    "Scute Mob": [card("Scute Mob", "Creature — Insect", "", { mana_cost: "{G}", cmc: 1, power: "1", toughness: "1", colors: ["G"] }),
+      "Name:Scute Mob\nManaCost:G\nTypes:Creature Insect\nPT:1/1\nT:Mode$ Phase | Phase$ Upkeep | ValidPlayer$ You | TriggerZones$ Battlefield | IsPresent$ Land.YouCtrl | PresentCompare$ GE5 | Execute$ TrigPutCounter\nSVar:TrigPutCounter:DB$ PutCounter | Defined$ Self | CounterType$ P1P1 | CounterNum$ 4"],
+    "Hornet Nest": [card("Hornet Nest", "Creature — Insect", "Defender", { mana_cost: "{2}{G}", cmc: 3, power: "0", toughness: "2", colors: ["G"] }),
+      "Name:Hornet Nest\nManaCost:2 G\nTypes:Creature Insect\nPT:0/2\nK:Defender\nT:Mode$ DamageDoneOnce | Execute$ TrigToken | ValidTarget$ Card.Self | TriggerZones$ Battlefield\nSVar:TrigToken:DB$ Token | TokenAmount$ X | TokenScript$ g_1_1_insect_flying_deathtouch | TokenOwner$ You\nSVar:X:TriggerCount$DamageAmount"],
+    "Nantuko Husk": [card("Nantuko Husk", "Creature — Zombie Insect", "", { mana_cost: "{2}{B}", cmc: 3, power: "2", toughness: "2", colors: ["B"] }),
+      "Name:Nantuko Husk\nManaCost:2 B\nTypes:Creature Zombie Insect\nPT:2/2\nA:AB$ Pump | Cost$ Sac<1/Creature> | Defined$ Self | NumAtt$ +2 | NumDef$ +2"],
+    "Mazirek, Kraul Death Priest": [card("Mazirek, Kraul Death Priest", "Legendary Creature — Insect Shaman", "", { mana_cost: "{3}{B}{G}", cmc: 5, power: "2", toughness: "2", colors: ["B", "G"] }),
+      "Name:Mazirek, Kraul Death Priest\nManaCost:3 B G\nTypes:Legendary Creature Insect Shaman\nPT:2/2\nK:Flying\nT:Mode$ Sacrificed | ValidCard$ Permanent.Other | Execute$ TrigCounters | TriggerZones$ Battlefield\nSVar:TrigCounters:DB$ PutCounterAll | ValidCards$ Creature.YouCtrl | CounterType$ P1P1 | CounterNum$ 1"],
+    "Constant Mists": [card("Constant Mists", "Instant", "Prevent all combat damage that would be dealt this turn.", { mana_cost: "{1}{G}", cmc: 2, colors: ["G"] }),
+      "Name:Constant Mists\nManaCost:1 G\nTypes:Instant\nA:SP$ Fog\nK:Buyback:Sac<1/Land>"],
+    "Titania, Nature's Force": [card("Titania, Nature's Force", "Legendary Creature — Elemental", "", { mana_cost: "{2}{G}{G}{G}", cmc: 5, power: "6", toughness: "6", colors: ["G"] }),
+      "Name:Titania, Nature's Force\nManaCost:2 G G G\nTypes:Legendary Creature Elemental\nPT:6/6\nT:Mode$ ChangesZone | Origin$ Any | Destination$ Battlefield | ValidCard$ Forest.YouCtrl | TriggerZones$ Battlefield | Execute$ TrigToken\nSVar:TrigToken:DB$ Token | TokenScript$ g_5_3_elemental | TokenOwner$ You"],
+    "Grist, the Hunger Tide": [card("Grist, the Hunger Tide", "Legendary Planeswalker — Grist", "", { mana_cost: "{1}{B}{G}", cmc: 3, colors: ["B", "G"], loyalty: "3" }),
+      "Name:Grist, the Hunger Tide\nManaCost:1 B G\nTypes:Legendary Planeswalker Grist\nLoyalty:3\nA:AB$ Token | Cost$ AddCounter<1/LOYALTY> | Planeswalker$ True | TokenScript$ bg_1_1_insect | SpellDescription$ Create a 1/1 Insect.\nA:AB$ LoseLife | Cost$ SubCounter<5/LOYALTY> | LifeAmount$ 5 | Defined$ Player.Opponent | Planeswalker$ True | SpellDescription$ Each opponent loses life."],
+  };
+  for (const [n, [c, s]] of Object.entries(more)) { cards[n] = c; scripts[n] = s; }
+
+  it("Scute Mob grows at upkeep with five lands", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0);
+    mk(t, "Opp", 1);
+    const mob = put(me, "Scute Mob", 1101);
+    for (let i = 0; i < 5; i++) put(me, "Forest", 1110 + i);
+    raw(me).resolve(mob.card.m.upkeep, "Scute Mob (upkeep)", 0, mob);
+    expect(raw(me).powerOf(mob)).toBe(5);
+  });
+
+  it("Hornet Nest blocks, and the damage makes flying, deathtouch Insects", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const wurm = put(opp, "Craw Wurm", 1201);
+    const nest = put(me, "Hornet Nest", 1202);
+    expect(me.planBlocks([wurm], opp).get(wurm)).toEqual([nest]);
+    raw(opp).fight(wurm, [nest], true);
+    const bugs = me.bf.filter((p) => p.card.name === "Insect token");
+    expect(bugs.length).toBe(6);
+    expect(bugs[0].card.m.kw).toEqual(expect.arrayContaining(["Flying", "Deathtouch"]));
+  });
+
+  it("a creature about to be removed is sacrificed to Nantuko Husk instead, and Mazirek counts it", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const husk = put(me, "Nantuko Husk", 1301);
+    const maz = put(me, "Mazirek, Kraul Death Priest", 1302);
+    put(me, "Grizzly Bears", 1303);
+    put(opp, "Mountain", 1304);
+    // The Bolt goes for Mazirek (the most valuable it can kill); Husk eats it first.
+    raw(opp).resolve(gc("Lightning Bolt", 1310).m.spell, "Lightning Bolt");
+    expect(me.bf.includes(maz)).toBe(false);
+    expect(me.graveyard.map((c) => c.name)).toContain("Mazirek, Kraul Death Priest");
+    expect(raw(me).powerOf(husk)).toBe(4);
+    expect(t.log.some((l) => /Nantuko Husk: sacrifices/.test(l))).toBe(true);
+  });
+
+  it("a fog stops a lethal attack, and buyback keeps it", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    for (let i = 0; i < 6; i++) put(me, "Forest", 1400 + i);
+    me.hand.push(gc("Constant Mists", 1410));
+    me.life = 5;
+    const wurm = put(opp, "Craw Wurm", 1420);
+    expect(me.tryFog(opp, [wurm], new Map())).toBe(true);
+    expect(me.hand.map((c) => c.name)).toEqual(["Constant Mists"]);
+    expect(me.bf.filter((p) => p.asLand).length).toBe(5);
+  });
+
+  it("Titania makes a 5/3 when a Forest enters; Grist uses its plus", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0);
+    mk(t, "Opp", 1);
+    put(me, "Titania, Nature's Force", 1501);
+    put(me, "Forest", 1502);
+    expect(me.bf.some((p) => p.card.name === "Elemental token" && p.power === 5)).toBe(true);
+    const grist = put(me, "Grist, the Hunger Tide", 1503);
+    expect(grist.loyalty).toBe(3);
+    expect(raw(me).useLoyalty()).toBe(true);
+    expect(grist.loyalty).toBe(4);
+    expect(me.bf.some((p) => p.card.name === "Insect token")).toBe(true);
+  });
+
+  it("Propaganda limits how many creatures can attack, by the mana to pay for them", () => {
+    cards.Propaganda = card("Propaganda", "Enchantment", "", { mana_cost: "{2}{U}", cmc: 3 });
+    scripts.Propaganda = "Name:Propaganda\nManaCost:2 U\nTypes:Enchantment\nS:Mode$ CantAttackUnless | ValidCard$ Creature | Target$ You | Cost$ 2";
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    put(opp, "Propaganda", 1601);
+    for (let i = 0; i < 3; i++) put(me, "Grizzly Bears", 1610 + i);
+    for (let i = 0; i < 2; i++) put(me, "Forest", 1620 + i);
+    raw(me).tableCombat();
+    expect(t.log.some((l) => /Pay \{2\} to attack Opp/.test(l))).toBe(true);
+    expect(opp.life).toBe(38);
+  });
+
+  it("keyword lords and Shifting Sliver: only Slivers block Slivers", () => {
+    cards["Muscle Sliver"] = card("Muscle Sliver", "Creature — Sliver", "", { mana_cost: "{1}{G}", cmc: 2, power: "1", toughness: "1", colors: ["G"] });
+    scripts["Striking Sliver"] = "Name:Striking Sliver\nManaCost:R\nTypes:Creature Sliver\nPT:1/1\nS:Mode$ Continuous | Affected$ Creature.Sliver+YouCtrl | AddKeyword$ First Strike";
+    cards["Striking Sliver"] = card("Striking Sliver", "Creature — Sliver", "", { mana_cost: "{R}", cmc: 1, power: "1", toughness: "1", colors: ["R"] });
+    scripts["Shifting Sliver"] = "Name:Shifting Sliver\nManaCost:3 U\nTypes:Creature Sliver\nPT:2/2\nS:Mode$ CantBlockBy | ValidAttacker$ Creature.Sliver | ValidBlocker$ Creature.nonSliver";
+    cards["Shifting Sliver"] = card("Shifting Sliver", "Creature — Sliver", "", { mana_cost: "{3}{U}", cmc: 4, power: "2", toughness: "2", colors: ["U"] });
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const muscle = put(me, "Muscle Sliver", 1701);
+    put(me, "Striking Sliver", 1702);
+    expect(raw(me).kw(muscle, "First Strike")).toBe(true);
+    const bear = put(opp, "Grizzly Bears", 1703);
+    expect(opp.canBlock(bear, muscle)).toBe(true);
+    put(me, "Shifting Sliver", 1704);
+    expect(opp.canBlock(bear, muscle)).toBe(false);
+  });
+
+  it("unblocked attackers go at a planeswalker worth killing, unless the player is dying", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const grist = put(opp, "Grist, the Hunger Tide", 1801);
+    for (let i = 0; i < 3; i++) put(opp, "Forest", 1810 + i);
+    put(me, "Craw Wurm", 1802);
+    put(me, "Grizzly Bears", 1803);
+    raw(me).tableCombat();
+    t.sweep();
+    expect(opp.bf.includes(grist)).toBe(false);
+    expect(opp.life).toBeLessThan(40);
+  });
+
+  it("Slivers: Legion counts, Gemhide makes mana, Constricting exiles until it leaves, Sedge regenerates", () => {
+    const sl = (name: string, script: string, cost = "{2}") => {
+      cards[name] = card(name, "Creature — Sliver", "", { mana_cost: cost, cmc: 2, power: "2", toughness: "2" });
+      scripts[name] = `Name:${name}\nManaCost:2\nTypes:Creature Sliver\nPT:2/2\n${script}`;
+    };
+    sl("Sliver Legion", "S:Mode$ Continuous | Affected$ Creature.Sliver | AddPower$ X | AddToughness$ X\nSVar:X:Count$Valid Sliver/Minus.1");
+    sl("Gemhide Sliver", "S:Mode$ Continuous | Affected$ Sliver | AddAbility$ AnyMana\nSVar:AnyMana:AB$ Mana | Cost$ T | Produced$ Any | Amount$ 1");
+    sl("Constricting Sliver", "S:Mode$ Continuous | Affected$ Creature.Sliver+YouCtrl | AddTrigger$ T1\nSVar:T1:Mode$ ChangesZone | Origin$ Any | Destination$ Battlefield | ValidCard$ Card.Self | Execute$ E1\nSVar:E1:DB$ ChangeZone | Origin$ Battlefield | Destination$ Exile | ValidTgts$ Creature.OppCtrl | Duration$ UntilHostLeavesPlay");
+    sl("Sedge Sliver", "S:Mode$ Continuous | Affected$ Sliver | AddAbility$ Regen\nSVar:Regen:AB$ Regenerate | Cost$ 1");
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const legion = put(me, "Sliver Legion", 1901);
+    put(me, "Gemhide Sliver", 1902);
+    expect(raw(me).powerOf(legion)).toBe(3); // one other Sliver
+    expect(potential(raw(me).sources())).toBe(2); // both tap for mana
+    const wurm = put(opp, "Craw Wurm", 1903);
+    const con = put(me, "Constricting Sliver", 1904);
+    expect(opp.bf.includes(wurm)).toBe(false);
+    raw(opp).removePerm(con, "destroy", "test");
+    expect(opp.bf.some((p) => p.card.name === "Craw Wurm")).toBe(true);
+    put(me, "Sedge Sliver", 1905);
+    raw(opp).resolve([{ k: "removal", how: "destroy", target: { types: ["Creature"] } }], "Murder");
+    expect(t.log.some((l) => /regenerates/.test(l))).toBe(true);
+    expect(me.bf.filter((p) => p.card.m.subtypes.includes("Sliver")).length).toBe(3);
+  });
+
+  it("a tutor ability is used in the main phase, and picks what helps the board", () => {
+    const t = new Table(false);
+    const me = mk(t, "Me", 0);
+    mk(t, "Opp", 1);
+    cards["Sliver Overlord"] = card("Sliver Overlord", "Legendary Creature — Sliver Mutant", "", { mana_cost: "{W}{U}{B}{R}{G}", cmc: 5, power: "7", toughness: "7" });
+    scripts["Sliver Overlord"] = "Name:Sliver Overlord\nManaCost:W U B R G\nTypes:Legendary Creature Sliver Mutant\nPT:7/7\nA:AB$ ChangeZone | Cost$ 3 | Origin$ Library | Destination$ Hand | ChangeType$ Sliver | ChangeNum$ 1";
+    put(me, "Sliver Overlord", 2001);
+    put(me, "Gemhide Sliver", 2002);
+    for (let i = 0; i < 4; i++) put(me, "Forest", 2010 + i);
+    me.library = [gc("Grizzly Bears", 2020), gc("Sliver Legion", 2021), gc("Constricting Sliver", 2022)];
+    expect(raw(me).tutorMain()).toBe(true);
+    // Legion makes the two Slivers out (and itself) bigger; Constricting has nothing to exile.
+    expect(me.hand.map((c) => c.name)).toEqual(["Sliver Legion"]);
+  });
+
+  it("an extra turn is taken right after the turn it was cast in", () => {
+    const t = new Table(true);
+    const me = new Player(deck("Bears", [["Forest", 99]]), cards, 1, scripts, { table: t });
+    t.players.push(me);
+    raw(me).resolve([{ k: "extraTurn" }], "Temporal Trespass");
+    const r = t.play(1);
+    expect(r.turns[0].lines.some((l) => /Your extra turn/.test(l))).toBe(true);
+    expect(r.turns[0].lands).toBe(2);
+  });
+
   it("a board wipe takes every creature, and a commander goes home", () => {
     const t = new Table(false);
     const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);

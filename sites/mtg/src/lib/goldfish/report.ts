@@ -99,6 +99,7 @@ export interface TableSummary {
   dealt: Record<string, number[]>; taken: Record<string, number[]>;
   hurt: { what: string; n: number; how: Record<string, number> }[]; // our cards the table answered, in how many games
   hurtPerGame: number[];
+  bySeat: { seat: number; games: number; won: number }[]; // our results by our place in the turn order
 }
 
 export function summarizeTable(games: GameResult[]): TableSummary | null {
@@ -133,6 +134,7 @@ export function summarizeTable(games: GameResult[]): TableSummary | null {
     places: [1, 2, 3, 4].map((p) => ts.filter((t) => t.place === p).length),
     deaths: [...deaths.values()].sort((a, b) => b.n - a.n), kills, life, dealt, taken,
     hurt: [...hurt.values()].sort((a, b) => b.n - a.n), hurtPerGame: ts.map((t) => t.hurt.filter((h) => !/token$/.test(h.what)).length),
+    bySeat: [1, 2, 3, 4].map((seat) => ({ seat, games: ts.filter((t) => (t.seat ?? 1) === seat).length, won: ts.filter((t) => (t.seat ?? 1) === seat && t.result === "won").length })).filter((x) => x.games),
   };
 }
 
@@ -142,11 +144,13 @@ export function tableSection(games: GameResult[], opponents: { name: string; arc
   if (!s) return [];
   const n = s.games;
   const out = ["## Against the table", ""];
-  out.push(`Three fixed opponents, the same cards in the same order every game and the same rules for every choice, so their play changes only when the game does. We sit first. A game is played to turn ${games[0].turns.length}.`, "");
+  const seats = s.bySeat.length > 1 ? "Our seat in the turn order rotates with the seed." : `We sit ${["first", "second", "third", "fourth"][s.bySeat[0].seat - 1]}.`;
+  out.push(`Three fixed opponents, the same cards in the same order every game and the same rules for every choice, so their play changes only when the game does. ${seats} A game is played to turn ${games[0].turns.length}.`, "");
   for (const o of opponents) out.push(`- **${o.name}** (${o.archetype})${o.note ? `: ${o.note}` : ""}`);
   if (opponents.length) out.push("");
   out.push(`- **Won ${share(s.won, n)}**${s.winTurns.length ? ` (median turn ${fmt(median(s.winTurns))}, range ${range(s.winTurns)})` : ""}; lost ${share(s.lost, n)}${s.deathTurns.length ? ` (out on turn ${range(s.deathTurns)})` : ""}${s.unfinished ? `; still going at the end ${share(s.unfinished, n)}` : ""}.`);
   out.push(`- Finishing place: ${s.places.map((c, i) => `${["1st", "2nd", "3rd", "4th"][i]} ${share(c, n)}`).join(", ")}.`);
+  if (s.bySeat.length > 1) out.push(`- Won by our seat: ${s.bySeat.map((x) => `${["1st", "2nd", "3rd", "4th"][x.seat - 1]} ${share(x.won, x.games)}`).join(", ")}.`);
   if (s.deaths.length) out.push(`- How we went out: ${s.deaths.map((d) => `${d.by} by ${d.how} ${share(d.n, s.lost || 1)}`).join(", ")} (share of losses).`);
   out.push("", "| Opponent | We took them out | Others did | Out on turn | Life we took | Life they took from us |", "|---|---|---|---|---|---|");
   for (const k of s.kills) out.push(`| ${k.name} | ${share(k.byUs, n)} | ${share(k.byOthers, n)} | ${k.turns.length ? range(k.turns) : "–"} | ${range(s.dealt[k.name])} | ${range(s.taken[k.name])} |`);
