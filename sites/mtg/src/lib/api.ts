@@ -6,6 +6,9 @@
 import { LOCAL_SERVER, authHeaders, conn } from "./connection.svelte";
 import type { ArtPosition, Focus } from "./artpos";
 import { getJson as bucketJson, signAll } from "./hosted";
+import type { EngineSpec } from "./goldfish/checks";
+
+export interface GoldfishData { source?: string; commit?: string; fetched?: string; scripts: Record<string, string>; engines: Record<string, EngineSpec> }
 import type { Art, Cards, Deck, EditOp, GenJob, GenPlan, GenRequest, GenThemes, HistoryEntry, Proxies } from "./types";
 
 /** "/art/...", "/img?u=...", "/box/..." from this PC's server, made absolute when the hosted page is talking to it. */
@@ -41,6 +44,8 @@ export const loadArt = async () =>
 export const loadProxies = async () =>
   conn.mode === "snapshot" ? signAll(await getJson<Proxies>("/data/proxies.json")) : getJson<Proxies>("/data/proxies.json");
 export const loadVersions = () => getJson<Record<string, number>>("/data/versions.json");
+/** Forge rules scripts for the decks' cards and each deck's engine checks, for the goldfish view. */
+export const loadGoldfish = () => getJson<GoldfishData>("/data/goldfish.json");
 export const loadHistory = (deck: string) => getJson<HistoryEntry[]>(`/data/history/${encodeURIComponent(deck)}.json`);
 /** When the snapshot was uploaded (snapshot mode only). */
 export const loadSnapshotMeta = () => bucketJson<{ exportedAt: string }>("data/meta.json");

@@ -11,6 +11,7 @@
   import SearchView from "./SearchView.svelte";
   import DeckView from "./DeckView.svelte";
   import HistoryView from "./HistoryView.svelte";
+  import GoldfishView from "./GoldfishView.svelte";
   import SignIn from "./SignIn.svelte";
 
   let decks = $state<Deck[] | null>(null);
@@ -112,7 +113,7 @@
     }
   });
 
-  const deck = $derived(route.view === "deck" || route.view === "history" || route.view === "boxshot" ? decks?.find((d) => d.id === route.deck) : undefined);
+  const deck = $derived(route.view === "deck" || route.view === "history" || route.view === "goldfish" || route.view === "boxshot" ? decks?.find((d) => d.id === route.deck) : undefined);
 </script>
 
 {#if notice}<p class="notice" role="status">{notice}</p>{/if}
@@ -143,6 +144,8 @@
   <BoxShot {deck} {cards} {proxies} side={route.side} />
 {:else if route.view === "history" && deck}
   <HistoryView {deck} onDataChanged={load} />
+{:else if route.view === "goldfish" && deck}
+  <GoldfishView {deck} {cards} />
 {:else if route.view === "compare"}
   <CompareView ids={route.decks} {decks} {cards} {art} {proxies} openCard={route.card} onArtChanged={reloadArt} />
 {:else if route.view === "search"}

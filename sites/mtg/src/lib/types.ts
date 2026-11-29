@@ -66,6 +66,7 @@ export interface Card {
   colors?: string[];
   color_identity?: string[];
   keywords?: string[];
+  produced_mana?: string[]; // colours its mana abilities can make ("C" = colourless)
   rarity?: string;
   set?: string;
   set_name?: string;

@@ -6,7 +6,8 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "goldfish": "node scripts/goldfish.ts"
   },
   "dependencies": {
     "@astrojs/svelte": "9.0.1",

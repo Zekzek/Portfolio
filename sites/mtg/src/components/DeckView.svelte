@@ -318,6 +318,7 @@
           </label>
           {#if !editable()}<p class="readonly-note">Showing the last upload. Connect to your PC (bottom left) to edit.</p>{:else}<button class="btn" class:on={editing} onclick={() => { editing = !editing; message = null; }} aria-pressed={editing}>{editing ? "Done editing" : "Edit list"}</button>{/if}
           {#if deck.status !== "pool"}<button class="btn" onclick={() => (showHand = !showHand)} aria-pressed={showHand}>{showHand ? "Hide sample hand" : "Sample hand"}</button>{/if}
+          {#if deck.status !== "pool"}<a class="btn" href={href({ view: "goldfish", deck: deck.id })} title="Play 200 goldfish games: ramp, land drops, whether the engine comes online">Goldfish</a>{/if}
           {#if boxChoices.length > 1}
             <label>
               <span class="eyebrow">Deck box style</span>
@@ -623,6 +624,7 @@
   .dim { color: var(--faint); font-size: var(--step--2); }
   .btn { font: inherit; font-size: var(--step--1); padding: 0.45rem 0.75rem; border-radius: var(--radius-m); border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; }
   .btn:hover { border-color: var(--faint); }
+  a.btn { text-decoration: none; display: inline-block; }
 
   .grid-area { display: flex; flex-direction: column; gap: var(--space-6); min-width: 0; }
   .group-head { font-family: var(--font-display); font-size: var(--step-1); font-weight: 600; display: flex; align-items: baseline; gap: var(--space-2); padding-bottom: var(--space-2); border-bottom: 1px solid var(--line); margin-bottom: var(--space-3); }
