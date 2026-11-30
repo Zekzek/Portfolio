@@ -66,8 +66,8 @@ function matches(c: Condition, deck: Deck, b: BoardItem): boolean {
   if (cats.length && !deck.categories.some((k) => cats.includes(k.name) && k.cards.some((e) => e.name === b.name))) return false;
   const tags = list(c.tag);
   if (tags.length && !tags.some((x) => b.tags.includes(x))) return false;
-  if (c.token != null && !(b.kind === "token" && b.creature && (c.token === "" || b.subtypes.includes(c.token)))) return false;
-  if (c.subtype && !b.subtypes.includes(c.subtype)) return false;
+  if (c.token != null && !(b.kind === "token" && b.creature && (c.token === "" || b.allTypes || b.subtypes.includes(c.token)))) return false;
+  if (c.subtype && !b.allTypes && !b.subtypes.includes(c.subtype)) return false;
   if (c.creature != null && b.creature !== c.creature) return false;
   return true;
 }

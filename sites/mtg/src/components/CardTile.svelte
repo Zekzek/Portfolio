@@ -1,12 +1,16 @@
 <script lang="ts">
+  import type { Rating } from "../lib/ratings";
   import type { BackFace, Card, DeckEntry } from "../lib/types";
 
-  let { entry, card, image, proxy = false, original = false, badge = null, badgeTitle = "", arts = 1, back = null, href }: {
+  let { entry, card, image, proxy = false, original = false, badge = null, badgeTitle = "", rating = null, arts = 1, back = null, href }: {
     entry: DeckEntry; card?: Card; image: string | null; proxy?: boolean; original?: boolean;
-    badge?: string | null; badgeTitle?: string; arts?: number; back?: BackFace | null; href: string;
+    badge?: string | null; badgeTitle?: string; rating?: Rating | null; arts?: number; back?: BackFace | null; href: string;
   } = $props();
 
   let flipped = $state(false);
+  // Only a clear result (see CardRatings.svelte) gets a tag.
+  const rated = $derived(rating && (rating.verdict === "helps" || rating.verdict === "hurts") ? rating : null);
+  const points = (x: number) => Math.abs(100 * x).toFixed(1);
   const showing = $derived(flipped && back ? back : { name: entry.name, image, proxy, original });
 </script>
 
@@ -22,10 +26,15 @@
     {/if}
   </a>
   <!-- Tags sit on the card's top and bottom edges, over the border, so they hide little of the card. -->
-  {#if badge !== null || back || showing.original}
+  {#if badge !== null || rated || back || showing.original}
     <div class="edge top">
       <span class="side">
         {#if badge !== null}<span class="tag badge mono" title={badgeTitle}>{badge}</span>{/if}
+        {#if rated}
+          <span class="tag rating mono {rated.verdict}"
+            title={`Simulator: drawing this ${rated.verdict} the deck's win rate by ${points(rated.change)} points (±${points(rated.margin)}), against a blank card. See At the table on the Goldfish page.`}>
+            {rated.verdict === "helps" ? "▲ +" : "▼ −"}{points(rated.change)}</span>
+        {/if}
         {#if back}
           <button class="tag flip mono" aria-pressed={flipped}
             title={flipped ? `Show the front: ${entry.name}` : `Show the back: ${back.name}`}
@@ -78,6 +87,9 @@
     pointer-events: auto;
   }
   .badge { color: var(--accent); font-weight: 700; }
+  .rating { font-weight: 700; }
+  .rating.helps { color: var(--good); border-color: var(--good); }
+  .rating.hurts { color: var(--warn); border-color: var(--warn); }
   .orig { color: var(--muted); }
   .arts { color: var(--accent); }
   .count { color: var(--fg); font-weight: 600; }

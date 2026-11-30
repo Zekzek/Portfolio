@@ -24,7 +24,9 @@ export interface FishCounts {
   mana4: Hist; damage6: Hist;
   engine?: { name: string; turn: number; online: number };
 }
-interface RunBase {
+/** A recorded run of games: what it was of, and its seeds. */
+export interface Recorded {
+  kind: string;
   deck: string;
   version: number; // the deck's version when it was played
   list: string; // listKey: the cards played
@@ -33,8 +35,8 @@ interface RunBase {
   from: number; games: number; // seeds from..from+games-1
   at: string;
 }
-export type TableRun = RunBase & { kind: "table"; stats: TableCounts };
-export type FishRun = RunBase & { kind: "goldfish"; stats: FishCounts };
+export type TableRun = Recorded & { kind: "table"; stats: TableCounts };
+export type FishRun = Recorded & { kind: "goldfish"; stats: FishCounts };
 export type Run = TableRun | FishRun;
 export interface CatalogData { runs: Run[] }
 
@@ -126,14 +128,14 @@ function addFish(a: FishCounts, b: FishCounts): FishCounts {
   };
 }
 
-type Which = Pick<Run, "kind" | "deck" | "basis">;
+type Which = Pick<Recorded, "kind" | "deck" | "basis">;
 const same = (a: Which, b: Which) => a.kind === b.kind && a.deck === b.deck && a.basis === b.basis;
 
 /** The first seed not played yet for this result. */
-export const nextSeed = (runs: Run[], r: Which) => Math.max(1, ...runs.filter((x) => same(x, r)).map((x) => x.from + x.games));
+export const nextSeed = (runs: Recorded[], r: Which) => Math.max(1, ...runs.filter((x) => same(x, r)).map((x) => x.from + x.games));
 
 /** Add a run. Seeds already counted would be the same games again, so where they overlap the bigger side stays. */
-export function addRun(runs: Run[], run: Run): { runs: Run[]; added: boolean } {
+export function addRun<R extends Recorded>(runs: R[], run: R): { runs: R[]; added: boolean } {
   const overlap = runs.filter((x) => same(x, run) && x.from < run.from + run.games && run.from < x.from + x.games);
   if (overlap.reduce((n, x) => n + x.games, 0) > run.games) return { runs, added: false };
   return { runs: [...runs.filter((x) => !overlap.includes(x)), run], added: true };
@@ -141,20 +143,20 @@ export function addRun(runs: Run[], run: Run): { runs: Run[]; added: boolean } {
 
 /** One deck's results of one kind, newest first: runs of the same thing added up (`games` = different games).
  *  The first is the current result, the rest are history. */
-function results<R extends Run>(mine: R[], add: (a: R["stats"], b: R["stats"]) => R["stats"]): R[] {
+export function results<R extends Recorded>(mine: R[], add: (a: R, b: R) => Partial<R>): R[] {
   const out = new Map<string, R>();
   for (const r of mine) {
     const a = out.get(r.basis);
     if (!a) { out.set(r.basis, r); continue; }
     const newer = r.at > a.at ? r : a;
-    out.set(r.basis, { ...newer, from: Math.min(a.from, r.from), games: a.games + r.games, stats: add(a.stats, r.stats) });
+    out.set(r.basis, { ...newer, from: Math.min(a.from, r.from), games: a.games + r.games, ...add(a, r) });
   }
   return [...out.values()].sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : 0));
 }
 export const tableResults = (runs: Run[], deck: string): TableRun[] =>
-  results(runs.filter((r): r is TableRun => r.kind === "table" && r.deck === deck), addTable);
+  results(runs.filter((r): r is TableRun => r.kind === "table" && r.deck === deck), (a, b) => ({ stats: addTable(a.stats, b.stats) }));
 export const fishResults = (runs: Run[], deck: string): FishRun[] =>
-  results(runs.filter((r): r is FishRun => r.kind === "goldfish" && r.deck === deck), addFish);
+  results(runs.filter((r): r is FishRun => r.kind === "goldfish" && r.deck === deck), (a, b) => ({ stats: addFish(a.stats, b.stats) }));
 
 /** What changed between a result and the one before it. */
 export function whatChanged(now: Pick<Run, "list" | "rules">, before: Pick<Run, "list" | "rules">): string {

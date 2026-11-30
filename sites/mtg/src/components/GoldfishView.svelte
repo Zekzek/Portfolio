@@ -8,6 +8,7 @@
   import { commanderLines, fmt, median, mulliganText, range, share, stuckCards, summarize, summarizeTable, unaffordableCards, unmodelledCards } from "../lib/goldfish/report";
   import { href } from "../lib/route";
   import type { Cards, Deck } from "../lib/types";
+  import CardRatings from "./CardRatings.svelte";
   import ThemeToggleButton from "./ThemeToggleButton.svelte";
 
   let { deck, cards }: { deck: Deck; cards: Cards } = $props();
@@ -174,6 +175,7 @@
           </ul>
         {/if}
       </section>
+      <CardRatings {deck} />
     {/if}
 
     <section>

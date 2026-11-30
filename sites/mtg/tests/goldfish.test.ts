@@ -3,6 +3,7 @@ import { ANY, parseCost, pay, potential, type ManaAbility, type Source } from ".
 import { model } from "../src/lib/goldfish/tagger.ts";
 import { forgeModel } from "../src/lib/goldfish/forge.ts";
 import { DEFAULT_POLICY, Game, idle, Player, Table, playTable, type OpponentSpec } from "../src/lib/goldfish/engine.ts";
+import { BLANK } from "../src/lib/goldfish/rate.ts";
 import type { Card, Cards, Deck } from "../src/lib/types.ts";
 import { measure, runEngine, staleNames, type EngineSpec } from "../src/lib/goldfish/checks.ts";
 import { deckReport, engineSection } from "../src/lib/goldfish/report.ts";
@@ -824,5 +825,124 @@ describe("goldfish at a table", () => {
       raw(me).combatTricks([bear], new Map([[bear, [wurm]]]), opp);
       expect(raw(me).kw(bear, "Deathtouch")).toBe(true);
     });
+  });
+  describe("creature types", () => {
+    const add: Record<string, [Card, string]> = {
+      "Maskwood Nexus": [card("Maskwood Nexus", "Artifact", "", { mana_cost: "{4}", cmc: 4 }),
+        "Name:Maskwood Nexus\nManaCost:4\nTypes:Artifact\nS:Mode$ Continuous | Affected$ Creature.YouCtrl | AffectedZone$ All | AddAllCreatureTypes$ True | Description$ Creatures you control are every creature type. The same is true for creature spells you control and creature cards you own that aren't on the battlefield.\nA:AB$ Token | Cost$ 3 T | TokenScript$ u_2_2_shapeshifter_changeling | TokenOwner$ You | SpellDescription$ Create a 2/2 blue Shapeshifter creature token with changeling."],
+      "Bug Lord": [card("Bug Lord", "Creature — Human", "", { mana_cost: "{G}", cmc: 1, power: "1", toughness: "1" }),
+        "Name:Bug Lord\nManaCost:G\nTypes:Creature Human\nPT:1/1\nS:Mode$ Continuous | Affected$ Insect.YouCtrl+Other | AddPower$ 1 | AddToughness$ 1 | Description$ Other Insects you control get +1/+1."],
+      "Bug Mourner": [card("Bug Mourner", "Creature — Human", "", { mana_cost: "{G}", cmc: 1, power: "1", toughness: "1" }),
+        "Name:Bug Mourner\nManaCost:G\nTypes:Creature Human\nPT:1/1\nT:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Insect.YouCtrl+Other | TriggerZones$ Battlefield | Execute$ Gain | TriggerDescription$ Whenever another Insect you control dies, you gain 3 life.\nSVar:Gain:DB$ GainLife | LifeAmount$ 3"],
+      "Plain Clone": [card("Plain Clone", "Creature — Shapeshifter", "", { mana_cost: "{U}", cmc: 1, power: "1", toughness: "1" }),
+        "Name:Plain Clone\nManaCost:U\nTypes:Creature Shapeshifter\nPT:1/1"],
+      "Nameless Inversion": [card("Nameless Inversion", "Kindred Instant — Shapeshifter", "Changeling (This card is every creature type.)", { mana_cost: "{1}{B}", cmc: 2 }),
+        "Name:Nameless Inversion\nManaCost:1 B\nTypes:Kindred Instant Shapeshifter\nK:Changeling\nA:SP$ Pump | ValidTgts$ Creature | NumAtt$ +3 | NumDef$ -3 | IsCurse$ True"],
+      "Amoeboid Changeling": [card("Amoeboid Changeling", "Creature — Shapeshifter", "Changeling", { mana_cost: "{1}{U}", cmc: 2, power: "1", toughness: "1" }),
+        "Name:Amoeboid Changeling\nManaCost:1 U\nTypes:Creature Shapeshifter\nPT:1/1\nK:Changeling\nA:AB$ Animate | Cost$ T | ValidTgts$ Creature | AddAllCreatureTypes$ True | SpellDescription$ Target creature gains all creature types until end of turn."],
+    };
+    for (const [n, [c, s]] of Object.entries(add)) { cards[n] = c; scripts[n] = s; }
+
+    it("Maskwood Nexus makes our creatures every type on the battlefield, and only ours", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+      put(me, "Bug Lord", 4001);
+      const bear = put(me, "Grizzly Bears", 4002), theirs = put(opp, "Grizzly Bears", 4003);
+      expect(raw(me).powerOf(bear)).toBe(2);
+      const nexus = put(me, "Maskwood Nexus", 4004);
+      expect(raw(me).powerOf(bear)).toBe(3);
+      expect([raw(me).typed(bear.card.m, "Sliver", { perm: bear }), raw(me).typed(theirs.card.m, "Sliver", { perm: theirs })]).toEqual([true, false]);
+      expect(raw(me).typed(bear.card.m, "Forest", { perm: bear })).toBe(false);
+      expect(raw(me).typed(nexus.card.m, "Insect", { perm: nexus })).toBe(false); // not a creature
+      expect(raw(me).snapshot().find((b: { name: string }) => b.name === "Grizzly Bears").allTypes).toBe(true);
+      raw(me).removePerm(nexus, "destroy", "test", opp, false);
+      expect(raw(me).powerOf(bear)).toBe(2);
+    });
+
+    it("Maskwood Nexus reaches our creature cards elsewhere, and Insect death triggers", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+      const bears = gc("Grizzly Bears", 4101).m, bolt = gc("Lightning Bolt", 4102).m;
+      put(me, "Bug Mourner", 4103);
+      const a = put(me, "Grizzly Bears", 4104), b = put(me, "Grizzly Bears", 4105);
+      raw(me).removePerm(a, "destroy", "test", opp, false);
+      expect(me.life).toBe(40);
+      expect(raw(me).typed(bears, "Insect")).toBe(false);
+      put(me, "Maskwood Nexus", 4106);
+      expect([raw(me).typed(bears, "Insect"), raw(me).typed(bolt, "Insect"), raw(opp).typed(bears, "Insect")]).toEqual([true, false, false]);
+      raw(me).removePerm(b, "destroy", "test", opp, false);
+      expect(me.life).toBe(43);
+    });
+
+    it("Maskwood Nexus makes changeling tokens, and nothing on it is left out", () => {
+      const m = gc("Maskwood Nexus", 4201).m;
+      expect(m.ignored).toEqual([]);
+      const t = new Table(false);
+      const me = mk(t, "Me", 0);
+      mk(t, "Opp", 1);
+      const nexus = put(me, "Maskwood Nexus", 4202);
+      for (let i = 0; i < 3; i++) put(me, "Forest", 4210 + i);
+      expect(raw(me).activate(false)).toBe(true);
+      const token = me.bf.find((p) => p.token === "creature")!;
+      expect([nexus.tapped, token.power, raw(me).typed(token.card.m, "Insect", { perm: token })]).toEqual([true, 2, true]);
+    });
+
+    it("changeling is every creature type, even off a creature; a plain Shapeshifter isn't", () => {
+      const me = mk(new Table(false), "Me", 0);
+      const inversion = gc("Nameless Inversion", 4301).m, clone = gc("Plain Clone", 4302).m;
+      expect([raw(me).typed(inversion, "Insect"), raw(me).typed(inversion, "Forest"), raw(me).typed(inversion, "Aura")]).toEqual([true, false, false]);
+      expect([raw(me).typed(clone, "Shapeshifter"), raw(me).typed(clone, "Insect")]).toEqual([true, false]);
+    });
+
+    it("lists a creature-type ability it never uses", () => {
+      const m = gc("Amoeboid Changeling", 4401).m;
+      expect(m.activated).toEqual([]);
+      expect(m.ignored.join()).toMatch(/gains all creature types/);
+    });
+  });
+  it("Dryad of the Ilysian Grove makes our lands every basic type, and that isn't listed as missing", () => {
+    cards["Dryad of the Ilysian Grove"] = card("Dryad of the Ilysian Grove", "Enchantment Creature — Nymph Dryad", "", { mana_cost: "{2}{G}", cmc: 3, power: "2", toughness: "4", colors: ["G"] });
+    scripts["Dryad of the Ilysian Grove"] = ["Name:Dryad of the Ilysian Grove", "ManaCost:2 G", "Types:Enchantment Creature Nymph Dryad", "PT:2/4",
+      "S:Mode$ Continuous | Affected$ You | AdjustLandPlays$ 1 | Description$ You may play an additional land on each of your turns.",
+      "S:Mode$ Continuous | Affected$ Land.YouCtrl | AddType$ AllBasicLandType | Description$ Lands you control are every basic land type in addition to their other types."].join("\n");
+    const t = new Table(false);
+    const me = mk(t, "Me", 0);
+    mk(t, "Opp", 1);
+    const forest = put(me, "Forest", 5001);
+    expect(raw(me).landTypes(forest)).toEqual(["Forest"]);
+    const dryad = put(me, "Dryad of the Ilysian Grove", 5002);
+    expect(dryad.card.m.ignored).toEqual([]);
+    expect(dryad.card.m.extraLands).toBe(1);
+    expect([...raw(me).landTypes(forest)].sort()).toEqual(["Forest", "Island", "Mountain", "Plains", "Swamp"]);
+  });
+
+  it("counts fogs and counterspells as cast, on other players' turns too", () => {
+    cards["Test Fog"] = card("Test Fog", "Instant", "Prevent all combat damage that would be dealt this turn.", { mana_cost: "{G}", cmc: 1 });
+    scripts["Test Fog"] = "Name:Test Fog\nManaCost:G\nTypes:Instant\nA:SP$ Fog";
+    const t = new Table(false);
+    const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+    const wurm = put(opp, "Craw Wurm", 5101);
+    put(me, "Forest", 5102);
+    me.life = 5;
+    me.hand = [gc("Test Fog", 5103)];
+    expect(me.tryFog(opp, [wurm], new Map())).toBe(true);
+    for (let i = 0; i < 2; i++) put(me, "Island", 5110 + i);
+    me.hand = [gc("Counterspell", 5120)];
+    opp.commanderTurn["Glissa Sunslayer"] = 2;
+    expect(t.counter(opp, gc("Glissa Sunslayer", 5121))).toBe(true);
+    expect([...me.spellsCast].sort()).toEqual(["Counterspell", "Test Fog"]);
+  });
+  it("a blank for testing cards is discarded first and never returned instead of a real card", () => {
+    const me = mk(new Table(false), "Me", 0);
+    const blank = { uid: 6001, name: BLANK.name, m: BLANK };
+    const wurm = gc("Craw Wurm", 6002);
+    me.hand = [gc("Grizzly Bears", 6003), blank, wurm];
+    expect(raw(me).worstInHand()).toBe(blank);
+    me.hand = [];
+    me.graveyard = [blank, wurm];
+    raw(me).resolve([{ k: "regrow", types: ["Permanent"], dest: "hand" }], "Test");
+    expect([me.hand, me.graveyard]).toEqual([[wurm], [blank]]);
+    raw(me).resolve([{ k: "regrow", types: ["Permanent"], dest: "hand" }], "Test");
+    expect(me.graveyard).toEqual([blank]);
   });
 });

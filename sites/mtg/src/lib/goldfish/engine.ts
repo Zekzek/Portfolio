@@ -93,6 +93,10 @@ interface Thing { perm?: Perm; card?: GameCard; m?: Model; ctl?: Player; owner?:
 interface StaticHit { h: Perm; c: Player; s: GenStatic }
 
 const CARD_TYPES = new Set(["Creature", "Land", "Artifact", "Enchantment", "Instant", "Sorcery", "Planeswalker", "Battle", "Kindred", "Tribal"]);
+// Subtypes that aren't creature types, so changeling and "every creature type" don't give them.
+const OTHER_SUBTYPES = new Set(["Plains", "Island", "Swamp", "Mountain", "Forest", "Desert", "Gate", "Cave", "Locus", "Lair", "Mine", "Tower", "Sphere", "Town", "Planet",
+  "Equipment", "Vehicle", "Spacecraft", "Fortification", "Contraption", "Treasure", "Food", "Clue", "Blood", "Gold", "Map", "Powerstone", "Junk", "Lander",
+  "Aura", "Saga", "Class", "Curse", "Shrine", "Cartouche", "Background", "Role", "Rune", "Case", "Room", "Adventure", "Arcane", "Lesson", "Trap", "Omen"]);
 const COLOR_WORD: Record<string, Color> = { White: "W", Blue: "U", Black: "B", Red: "R", Green: "G" };
 
 /** How a seat at the table decides. Every number is a weight or a threshold for the same rules. */
@@ -132,6 +136,7 @@ export interface BoardItem {
   name: string;
   kind: "card" | "token" | "stolen";
   subtypes: string[];
+  allTypes?: boolean; // every creature type (changeling, Maskwood Nexus)
   creature: boolean;
   power: number;
   tags: string[]; // what the card does, from its model (see tagsOf)
@@ -290,6 +295,7 @@ export class Player {
   private lifeDepth = 0;
   private chosenColor: Color | undefined; // Prism Ring and the like: the deck's most common colour
   castThisTurn: string[] = [];
+  spellsCast = new Set<string>(); // every spell we cast this game, on anyone's turn (fogs and counterspells too)
   pendingCascade = false; // Codie's mana was used: the next spell cascades into an instant or sorcery
   delayedReturn: GameCard[] = []; // flickered until the end step (Eerie Interlude)
   unmodelled: Record<string, string[]> = {};
@@ -382,7 +388,7 @@ export class Player {
   private artifacts() { return this.bf.filter((p) => p.card.m.types.includes("Artifact") || p.token === "Treasure" || p.token === "Gold").length; }
   private lands() { return this.bf.filter((p) => p.asLand); }
   private landTypes(p: Perm): string[] {
-    if (this.onBattlefield((m) => m.name === "Dryad of the Ilysian Grove").length) return [...BASIC_TYPES];
+    if (this.onBattlefield((m) => !!m.landsEveryType).length) return [...BASIC_TYPES];
     return p.asLand?.types ?? [];
   }
   private statics() {
@@ -443,7 +449,7 @@ export class Player {
     if (grant.length || generic) {
       for (const p of this.bf) {
         if (p.tapped || p.asLand || !this.isCreature(p) || p.card.m.mana || (p.sick && !this.has(p, "Haste"))) continue;
-        const old = grant.some((t) => p.card.m.subtypes.includes(t) || p.card.m.subtypes.includes("Shapeshifter"));
+        const old = grant.some((t) => this.typed(p.card.m, t, { perm: p }));
         if (old || (generic && this.staticsOn(p).some((e) => e.s.grantMana))) out.push({ id: String(p.uid), label: p.card.name, ability: { cost: 0, out: [ANY] }, keep: 4 });
       }
     }
@@ -462,13 +468,13 @@ export class Player {
       for (const r of p.card.m.reducers) {
         if (r.creature && !creature) continue;
         if (r.color && !m.colors.includes(r.color)) continue;
-        if (r.subtype && !m.subtypes.includes(r.subtype) && !m.subtypes.includes("Shapeshifter")) continue;
+        if (r.subtype && !this.typed(m, r.subtype)) continue;
         if (r.colored) cost.pips = cost.pips.filter((pip, i, all) => !(pip.length === 1 && all.findIndex((q) => q.length === 1 && q[0] === pip[0]) === i));
         else cost.generic = Math.max(0, cost.generic - r.amount);
       }
     }
     if (m.affinity) {
-      const n = m.affinity.toLowerCase() === "artifact" ? this.artifacts() : this.bf.filter((p) => this.isCreature(p) && p.card.m.subtypes.includes(m.affinity!)).length;
+      const n = m.affinity.toLowerCase() === "artifact" ? this.artifacts() : this.bf.filter((p) => this.isCreature(p) && this.typed(p.card.m, m.affinity!, { perm: p })).length;
       cost.generic = Math.max(0, cost.generic - n);
     }
     // Delve: exile cards from the graveyard to pay generic mana.
@@ -635,6 +641,7 @@ export class Player {
       if (this.playable.includes(card) && this.exile.includes(card)) { this.exile = this.exile.filter((c) => c !== card); this.playable = this.playable.filter((c) => c !== card); }
     }
     this.castThisTurn.push(card.name);
+    this.spellsCast.add((card.of ?? card).name);
     this.castingFrom = fromCommand ? "Command" : fromYard ? "Graveyard" : "Hand";
     const how = free ? "free" : `${costText(cost)}${x ? ` (X=${x})` : ""} with ${paid.join(", ") || "floating mana"}`;
     this.say(`Cast ${card.name}${fromYard ? " (from the graveyard)" : ""}${card.prepFrom != null ? ` (prepared, from ${this.bf.find((q) => q.uid === card.prepFrom)?.card.name ?? "?"})` : ""}${fromCommand ? " (commander)" : ""}${card.m.idle ? " (no effect in a goldfish)" : ""} for ${how}${others.length ? `; also castable: ${[...new Set(others)].join(", ")}` : ""}`);
@@ -642,7 +649,7 @@ export class Player {
     const m = card.m;
     // Cascade.
     const cascadeType = this.statics().cascadeType;
-    if (m.cascade || (cascadeType && m.subtypes.includes(cascadeType))) this.cascade(card);
+    if (m.cascade || (cascadeType && this.typed(m, cascadeType))) this.cascade(card);
     if (this.pendingCascade && !free) {
       this.pendingCascade = false;
       this.cascade(card, true);
@@ -653,13 +660,13 @@ export class Player {
       const color = ct.color === "chosen" ? this.chosenColor : ct.color;
       if (color && !m.colors.includes(color)) continue;
       if (ct.creature && !m.types.includes("Creature")) continue;
-      if (ct.subtype && !m.subtypes.includes(ct.subtype) && !m.subtypes.includes("Shapeshifter")) continue;
+      if (ct.subtype && !this.typed(m, ct.subtype)) continue;
       this.resolve(ct.effects, `${p.card.name} (spell cast)`, 0, p);
     }
     // At a table: other players' "whenever an opponent casts" triggers, then their chance to counter it.
     if (!this.table.solo) {
       this.table.emit("cast", this, { m });
-      const protectedType = this.bf.some((q) => q.card.m.protectsType && (m.subtypes.includes(q.card.m.protectsType) || m.subtypes.includes("Shapeshifter")));
+      const protectedType = this.bf.some((q) => q.card.m.protectsType && this.typed(m, q.card.m.protectsType));
       if (!m.uncounterable && !protectedType && this.table.counter(this, card)) {
         if (fromCommand) this.command.push(card);
         else if (card.prepFrom == null) this.graveyard.push(card.of ?? card);
@@ -726,7 +733,7 @@ export class Player {
     this.resolve(this.fx(m, "etb"), card.name, 0, p);
     this.table.fire({ kind: "zone", perm: p, card, ctl: this, from: origin, to: "Battlefield" });
     for (const q of [...this.bf]) for (const g of q.token || q.card.m.generic ? [] : q.card.m.grantEtb ?? []) {
-      if (m.subtypes.includes(g.affected) || m.subtypes.includes("Shapeshifter") || (g.affected === "Creature" && this.isCreature(p))) this.resolve(g.effects, `${card.name} (from ${q.card.name})`, 0, p);
+      if (this.typed(m, g.affected, { perm: p }) || (g.affected === "Creature" && this.isCreature(p))) this.resolve(g.effects, `${card.name} (from ${q.card.name})`, 0, p);
     }
     if (this.isCreature(p)) this.creatureEntered(p);
     if (!this.table.solo) this.table.emit("enters", this, { m, perm: p });
@@ -792,17 +799,17 @@ export class Player {
     if (!m) return 1;
     const plus = Number(m[3] ?? 0);
     const spec = m[2];
-    const match = (name: string, mm: Model) => spec.split(",").some((alt) => {
+    const match = (name: string, mm: Model, perm?: Perm) => spec.split(",").some((alt) => {
       const named = /named([^+]+)/.exec(alt)?.[1];
       const [base, ...props] = alt.replace(/named[^+]+/, "").split(/[.+]/).filter(Boolean);
-      if (base === "Land" ? !mm.land : base !== "Card" && base !== "Permanent" && !mm.types.includes(base) && !mm.subtypes.includes(base)) return false;
+      if (base === "Land" ? !mm.land : base !== "Card" && base !== "Permanent" && !mm.types.includes(base) && !this.typed(mm, base, { perm })) return false;
       if (named && name !== named) return false;
       void props;
       return true;
     });
     if (m[1] === "ValidHand") return this.hand.filter((c) => match(c.name, c.m)).length + plus;
     if (m[1] === "ValidGraveyard") return this.graveyard.filter((c) => match(c.name, c.m)).length + plus;
-    let n = this.bf.filter((p) => match(p.card.name, p.asLand ? { ...p.card.m, land: p.asLand } : p.card.m)).length;
+    let n = this.bf.filter((p) => match(p.card.name, p.asLand ? { ...p.card.m, land: p.asLand } : p.card.m, p)).length;
     // "Other" leaves out the card itself.
     if (/\+Other/.test(spec) && this.bf.some((p) => p.card.name === from)) n -= 1;
     return Math.max(0, n) + plus;
@@ -815,7 +822,7 @@ export class Player {
   }
   private pumpHits(pump: { affected: string; color?: Color }, m: Model): boolean {
     if (pump.color && !m.colors.includes(pump.color)) return false;
-    return pump.affected === "Creature" || m.subtypes.includes(pump.affected) || m.subtypes.includes("Shapeshifter");
+    return pump.affected === "Creature" || m.subtypes.includes(pump.affected) || !!m.allTypes;
   }
 
   /** A creature's power right now: printed or counted, plus lords and Equipment (its controller's). */
@@ -843,7 +850,7 @@ export class Player {
     for (const q of this.table.players) {
       if (!q.alive) continue;
       if (!type) { n += q.count(pump.perCount, ""); continue; }
-      for (const p of q.bf) if (!p.asLand && (p.card.m.subtypes.includes(type) || p.card.m.subtypes.includes("Shapeshifter"))) n++;
+      for (const p of q.bf) if (!p.asLand && this.typed(p.card.m, type, { perm: p })) n++;
     }
     return Math.max(0, n - 1);
   }
@@ -867,7 +874,7 @@ export class Player {
   private has(p: Perm, kw: "Haste" | "Double Strike" | "Lifelink"): boolean {
     const m = p.card.m;
     if (kw === "Haste" ? m.haste || !!p.borrowed : kw === "Lifelink" ? m.lifelink : m.doubleStrike) return true;
-    if (kw === "Lifelink" && this.ctl(p).bf.some((q) => q.card.m.grantLifelink && (m.subtypes.includes(q.card.m.grantLifelink) || m.subtypes.includes("Shapeshifter")))) return true;
+    if (kw === "Lifelink" && this.ctl(p).bf.some((q) => q.card.m.grantLifelink && this.typed(m, q.card.m.grantLifelink, { perm: p }))) return true;
     if (kw === "Haste" && !m.generic && m.hasteIfOppLife != null && this.ctl(p).opps.some((q) => q.life <= m.hasteIfOppLife!)) return true;
     if (this.staticKeywords(p).includes(kw) || p.tempKw?.includes(kw) || p.anim?.keywords.includes(kw)) return true;
     return this.ctl(p).bf.some((q) => !q.card.m.generic && (
@@ -1198,7 +1205,7 @@ export class Player {
     for (const q of ac.bf) {
       if (q.card.m.generic) continue;
       const t = q.card.m.evasion;
-      if (t && (a.card.m.subtypes.includes(t) || a.card.m.subtypes.includes("Shapeshifter")) && !b.card.m.subtypes.includes(t) && !b.card.m.subtypes.includes("Shapeshifter")) return false;
+      if (t && this.typed(a.card.m, t, { perm: a }) && !this.typed(b.card.m, t, { perm: b })) return false;
     }
     if (this.kw(a, "Flying") && !this.kw(b, "Flying") && !this.kw(b, "Reach")) return false;
     return !this.kw(a, "Menace");
@@ -1401,6 +1408,7 @@ export class Player {
       if (o.e.unless && pay(caster.sources(), { generic: o.e.unless, pips: [], x: 0 })) continue;
       this.spend(p, o.cost);
       this.hand = this.hand.filter((c) => c !== o.c);
+      this.spellsCast.add(o.c.name);
       this.graveyard.push(o.c);
       this.say(`  ${o.c.name} counters ${card.name}${caster.seat === 0 ? "" : ` (${caster.name})`}`);
       caster.noteHurt(card.name, this, "countered");
@@ -1423,7 +1431,7 @@ export class Player {
         if (on === "damaged" && data.victim !== this) continue;
         if (on === "attacked" && data.victim !== this) continue;
         const m = data.m;
-        if (t.types?.length && m && !t.types.some((x) => (x === "Land" ? !!data.land || !!m.land : m.types.includes(x) || m.subtypes.includes(x)))) continue;
+        if (t.types?.length && m && !t.types.some((x) => (x === "Land" ? !!data.land || !!m.land : m.types.includes(x) || this.typed(m, x, { perm: data.perm, ctl: actor })))) continue;
         if (t.other && data.perm === p) continue;
         if (t.nontoken && data.perm?.token) continue;
         if (t.unless) {
@@ -1449,8 +1457,9 @@ export class Player {
   private regrow(e: Extract<Effect, { k: "regrow" }>, from: string) {
     const fits = (c: GameCard) => {
       const m = c.m;
+      if (m.dead) return false;
       const types = m.land ? ["Land", ...m.types] : m.types;
-      const ok = e.types.some((t) => (t === "Permanent" ? !types.includes("Instant") && !types.includes("Sorcery") : types.includes(t) || m.subtypes.includes(t)));
+      const ok = e.types.some((t) => (t === "Permanent" ? !types.includes("Instant") && !types.includes("Sorcery") : types.includes(t) || this.typed(m, t)));
       return ok && (e.maxMv !== "lands" || m.mv <= this.lands().length);
     };
     const pool = [...this.graveyard.filter(fits).map((c) => ({ c, zone: "graveyard" as const })), ...(e.fromHand ? this.hand.filter(fits).map((c) => ({ c, zone: "hand" as const })) : [])];
@@ -1471,7 +1480,7 @@ export class Player {
   private yardCastable(): GameCard[] {
     const types = this.bf.flatMap((p) => p.card.m.castFromYard ?? []);
     if (!types.length) return [];
-    return this.graveyard.filter((c) => !c.m.land && types.some((t) => c.m.subtypes.includes(t) || c.m.subtypes.includes("Shapeshifter")));
+    return this.graveyard.filter((c) => !c.m.land && types.some((t) => this.typed(c.m, t)));
   }
 
   /** Creature cards just put into the graveyard from the library: Colossal Grave-Reaver puts one onto the battlefield. */
@@ -1543,7 +1552,7 @@ export class Player {
   /** Regenerate a creature of ours that would be destroyed, when we can pay (Sedge Sliver's {B}, Clot Sliver's {2}). */
   tryRegen(p: Perm, why: string): boolean {
     if (!this.isCreature(p) || !this.bf.includes(p) || this.permValue(p) < 2) return false;
-    const fits = (t?: string) => !t || p.card.m.subtypes.includes(t) || p.card.m.subtypes.includes("Shapeshifter") || (t === "Creature");
+    const fits = (t?: string) => !t || t === "Creature" || this.typed(p.card.m, t, { perm: p });
     const abs = [...(p.card.m.regen ?? []).filter((r) => !r.affected), ...this.bf.filter((q) => !q.token && !q.card.m.generic).flatMap((q) => (q.card.m.regen ?? []).filter((r) => r.affected && fits(r.affected))),
       ...this.staticsOn(p).filter((e) => e.s.grantRegen).map((e) => ({ cost: e.s.grantRegen! }))]
       .sort((a, b) => costValue(a.cost) - costValue(b.cost));
@@ -1605,8 +1614,8 @@ export class Player {
    *  answers it brings. For choosing what a tutor finds. */
   private boardGain(m: Model): number {
     const mine = this.creatures();
-    const of = (t: string) => mine.filter((p) => t === "Creature" || p.card.m.subtypes.includes(t) || p.card.m.subtypes.includes("Shapeshifter")).length
-      + (m.types.includes("Creature") && (t === "Creature" || m.subtypes.includes(t) || m.subtypes.includes("Shapeshifter")) ? 1 : 0);
+    const of = (t: string) => mine.filter((p) => t === "Creature" || this.typed(p.card.m, t, { perm: p })).length
+      + (m.types.includes("Creature") && (t === "Creature" || this.typed(m, t)) ? 1 : 0);
     const KW: Record<string, number> = { Flying: 1.5, "First Strike": 1, "Double Strike": 2, Indestructible: 2, Shroud: 1, Hexproof: 1, Trample: 0.7, Deathtouch: 1, Lifelink: 0.7, Haste: 0.4, Vigilance: 0.4, Menace: 0.8 };
     let v = m.types.includes("Creature") ? m.power * 0.6 + m.toughness * 0.2 + (m.kw ?? []).reduce((n, k) => n + (KW[k] ?? 0.3), 0) : 0;
     for (const pump of m.pumps ?? []) {
@@ -1634,6 +1643,7 @@ export class Player {
       if (!pm) continue;
       this.spend(pm, cost);
       this.hand = this.hand.filter((k) => k !== c);
+      this.spellsCast.add(c.name);
       this.say(`  ${c.name} (fog) against ${through} damage from ${atk.name}`);
       this.table.emit("cast", this, { m: c.m });
       if (!c.m.uncounterable && this.table.counter(this, c)) { this.graveyard.push(c); return false; }
@@ -1763,7 +1773,7 @@ export class Player {
           const next = potential(this.everythingUntapped()) + 1;
           const lands = this.lands().length;
           const spare = this.hand.filter((c) => (c.m.land ? lands + this.hand.filter((k) => k.m.land).length > 6 : c.m.mv > next + 2 || !!this.held(c.m)))
-            .sort((a, b) => b.m.mv - a.m.mv).slice(0, e.n);
+            .sort((a, b) => Number(!!b.m.dead) - Number(!!a.m.dead) || b.m.mv - a.m.mv).slice(0, e.n);
           if (!spare.length) { this.say(`  ${from}: keeps the hand`); break; }
           this.hand = this.hand.filter((c) => !spare.includes(c));
           this.graveyard.push(...spare);
@@ -1815,12 +1825,12 @@ export class Player {
           // "Each player creates ..." (Koloth): every player at the table gets them.
           if (e.each && !this.table.solo) {
             for (const q of this.opps) {
-              for (let i = 0; i < n; i++) { const t = q.token("creature", e.type, e.power, e.toughness, e.kw); if (e.cantBlock) t.card.m = { ...t.card.m, cantBlock: true }; q.creatureEntered(t); }
+              for (let i = 0; i < n; i++) { const t = q.token("creature", e.type, e.power, e.toughness, e.kw, e.allTypes); if (e.cantBlock) t.card.m = { ...t.card.m, cantBlock: true }; q.creatureEntered(t); }
             }
             this.say(`  ${from}: each opponent gets ${n} ${e.power}/${e.toughness} ${e.type} token${n > 1 ? "s" : ""} too`);
           }
           for (let i = 0; i < n; i++) {
-            const t = this.token("creature", e.type, e.power, e.toughness, e.kw);
+            const t = this.token("creature", e.type, e.power, e.toughness, e.kw, e.allTypes);
             if (e.cantBlock) t.card.m = { ...t.card.m, cantBlock: true };
             t.tapped = !!e.tapped;
             this.ev("tokens");
@@ -1909,8 +1919,8 @@ export class Player {
     }
   }
 
-  private token(kind: "Treasure" | "Gold" | "Lander" | "creature", type = "", power = 0, toughness = 0, kw?: string[]): Perm {
-    const m = kind === "Treasure" ? TREASURE : kind === "Gold" ? GOLD : kind === "Lander" ? LANDER : { ...blankModel(`${type} token`, null), types: ["Creature"], subtypes: [type], power, toughness, ...(kw?.length ? { kw } : {}) };
+  private token(kind: "Treasure" | "Gold" | "Lander" | "creature", type = "", power = 0, toughness = 0, kw?: string[], allTypes?: boolean): Perm {
+    const m = kind === "Treasure" ? TREASURE : kind === "Gold" ? GOLD : kind === "Lander" ? LANDER : { ...blankModel(`${type} token`, null), types: ["Creature"], subtypes: [type], power, toughness, ...(kw?.length ? { kw } : {}), ...(allTypes ? { allTypes } : {}) };
     const p: Perm = { uid: ++this.uid + 100000, card: { uid: this.uid, name: m.name, m }, owner: this, tapped: false, sick: true, token: kind, power, toughness };
     this.bf.push(p);
     this.table.ticks++;
@@ -1974,9 +1984,9 @@ export class Player {
   }
   private tutorFits(c: GameCard, f: CardFilter, x: number): boolean {
     const m = c.m;
-    if (m.types.includes("Land")) return false;
+    if (m.dead || m.types.includes("Land")) return false;
     if (f.types.length && !f.types.some((t) => m.types.includes(t))) return false;
-    if (f.subtype && !m.subtypes.includes(f.subtype) && !m.subtypes.includes("Shapeshifter")) return false;
+    if (f.subtype && !this.typed(m, f.subtype)) return false;
     if (f.color && !m.colors.includes(f.color)) return false;
     const max = f.maxMv === "X" ? x : f.maxMv;
     return !(max != null && m.mv > max);
@@ -1985,9 +1995,9 @@ export class Player {
   private tutor(f: CardFilter, dest: "hand" | "battlefield", x: number, from: string) {
     const ok = (c: GameCard) => {
       const m = c.m;
-      if (m.types.includes("Land")) return false;
+      if (m.dead || m.types.includes("Land")) return false;
       if (f.types.length && !f.types.some((t) => m.types.includes(t))) return false;
-      if (f.subtype && !m.subtypes.includes(f.subtype) && !m.subtypes.includes("Shapeshifter")) return false;
+      if (f.subtype && !this.typed(m, f.subtype)) return false;
       if (f.color && !m.colors.includes(f.color)) return false;
       const max = f.maxMv === "X" ? x : f.maxMv;
       if (max != null && m.mv > max) return false;
@@ -2315,7 +2325,7 @@ export class Player {
         p.damage = d;
         if (dealt <= 0) continue;
         const c = this.ctl(p);
-        const granted = c.bf.filter((q) => !q.token && !q.card.m.generic).flatMap((q) => (q.card.m.grantDamaged ?? []).filter((g) => p.card.m.subtypes.includes(g.affected) || p.card.m.subtypes.includes("Shapeshifter")).map((g) => g.effects));
+        const granted = c.bf.filter((q) => !q.token && !q.card.m.generic).flatMap((q) => (q.card.m.grantDamaged ?? []).filter((g) => this.typed(p.card.m, g.affected, { perm: p })).map((g) => g.effects));
         this.table.fire({ kind: "damage", target: { perm: p }, amount: dealt, combat: true });
         this.table.fire({ kind: "damageOnce", sources: [], ctl: c, target: { perm: p }, amount: dealt, combat: true });
         for (const fx of [p.card.m.generic ? [] : p.card.m.damaged ?? [], ...granted]) if (fx.length) { c.lastDamage = dealt; c.resolve(fx, `${p.card.name} (dealt ${dealt} damage)`, 0, p); }
@@ -2514,7 +2524,7 @@ export class Player {
     const owner = x.owner ?? perm?.owner;
     const types = perm ? (perm.asLand ? ["Land", ...m.types] : this.isCreature(perm) ? [...new Set([...m.types, "Creature"])] : m.types) : m.land ? ["Land", ...m.types] : m.types;
     const isSelf = !!host && ((perm && perm === host) || (!!x.card && x.card.uid === host.card.uid));
-    const sub = (t: string) => m.subtypes.includes(t) || (m.subtypes.includes("Shapeshifter") && !CARD_TYPES.has(t) && types.includes("Creature"));
+    const sub = (t: string) => this.typed(m, t, { perm, ctl });
     const has = (t: string) => types.includes(t) || sub(t) || (t === "Land" && !!m.land);
     const power = () => (perm ? this.ctl(perm).powerOf(perm) : m.power);
     const cmp = (v: number, op: string, n: number) => ({ LE: v <= n, GE: v >= n, EQ: v === n, LT: v < n, GT: v > n, NE: v !== n }[op] ?? false);
@@ -2688,8 +2698,33 @@ export class Player {
       if (!c.alive) continue;
       for (const h of c.bf) if (h.card.m.generic) for (const s of h.card.m.statics ?? []) list.push({ h, c, s });
     }
-    t.liveCache = { tick: t.ticks, list };
+    t.liveCache = { tick: t.ticks, list, types: list.filter((e) => e.s.p.AddAllCreatureTypes === "True") };
     return list;
+  }
+
+  /** Does this card or permanent have a subtype? Printed, by changeling, or because something makes our creatures
+   *  every creature type (Maskwood Nexus). `ctl`: who controls it, or owns the card (us, unless given). */
+  typed(m: Model, t: string, x: { perm?: Perm; ctl?: Player } = {}): boolean {
+    return m.subtypes.includes(t) || (!CARD_TYPES.has(t) && !OTHER_SUBTYPES.has(t) && this.everyType(m, x));
+  }
+  /** Is it every creature type? */
+  everyType(m: Model, x: { perm?: Perm; ctl?: Player } = {}): boolean {
+    if (m.allTypes) return true;
+    const t = this.table;
+    if (t.typing) return false; // which creatures it reaches can't depend on their types
+    const all = this.liveStatics() && t.liveCache!.types;
+    if (!all.length || !(x.perm ? this.isCreature(x.perm) : m.types.includes("Creature"))) return false;
+    const ctl = x.ctl ?? (x.perm ? this.ctl(x.perm) : this);
+    t.typing = true;
+    try {
+      return all.some((e) => {
+        const to = e.s.p.Affected;
+        if (!to || !e.c.condOk(e)) return false;
+        if (x.perm) return e.c.valid(to, { perm: x.perm, m, ctl }, e.h, e.c);
+        // Elsewhere ("creature spells you control and creature cards you own").
+        return e.s.p.AffectedZone === "All" && e.c.valid(to.replace(/YouCtrl/g, "YouOwn"), { m, ctl, owner: ctl }, e.h, e.c);
+      });
+    } finally { t.typing = false; }
   }
 
   /** The continuous static abilities reaching a permanent now: lords, Equipment, and what those grant it (Sedge
@@ -3074,7 +3109,7 @@ export class Player {
         const gd = s.card.m.goad;
         if (!gd || s.token || s.card.m.generic) continue;
         if (gd.oppOnly && g === this) continue;
-        if (gd.affected !== "Creature" && !p.card.m.subtypes.includes(gd.affected) && !p.card.m.subtypes.includes("Shapeshifter")) continue;
+        if (gd.affected !== "Creature" && !this.typed(p.card.m, gd.affected, { perm: p })) continue;
         if (gd.powerBelow && !(this.powerOf(p) < g.powerOf(s))) continue;
         if (!out.includes(g)) out.push(g);
       }
@@ -3111,7 +3146,7 @@ export class Player {
     for (const p of [...this.bf]) {
       if (!p.card.m.allyAttacks?.length || p.token || p.card.m.generic) continue;
       const types = p.card.m.allyAttacksTypes;
-      for (const a of atk) if (!types || types.some((t) => a.card.m.subtypes.includes(t) || a.card.m.subtypes.includes("Shapeshifter"))) this.resolve(p.card.m.allyAttacks, `${p.card.name} (${a.card.name} attacks)`, 0, p);
+      for (const a of atk) if (!types || types.some((t) => this.typed(a.card.m, t, { perm: a }))) this.resolve(p.card.m.allyAttacks, `${p.card.name} (${a.card.name} attacks)`, 0, p);
     }
     if (sneak && atk.includes(sneak)) {
       sneak.bounceAtEnd = true;
@@ -3274,6 +3309,7 @@ export class Player {
     const lands = this.lands().length;
     return [...this.hand].sort((a, b) => badness(b) - badness(a))[0];
     function badness(c: GameCard) {
+      if (c.m.dead) return Infinity;
       if (c.m.land) return lands + landsInHand >= 7 ? 5 + landsInHand : -5;
       return (c.m.hold ? 4 : 0) + c.m.mv * 0.5;
     }
@@ -3371,6 +3407,9 @@ export class Player {
     } else this.mull = this.mulligan();
     this.kept = this.hand.map((c) => c.name);
   }
+
+  /** The cards already placed before the first draw: kept in hand, or put on the bottom by mulligans. */
+  openingSeen(): string[] { return [...this.kept, ...this.mull.bottomed]; }
 
   /** What a turn record counts from: reset as our turn starts (at a table, the round's other turns count too). */
   resetTurnStats() {
@@ -3535,6 +3574,7 @@ export class Player {
   private snapshot(): BoardItem[] {
     return this.bf.filter((p) => !p.asLand).map((p) => ({
       name: p.card.name, kind: p.token === "stolen" || p.owner !== this ? "stolen" : p.token ? "token" : "card", subtypes: p.card.m.subtypes,
+      ...(this.everyType(p.card.m, { perm: p }) ? { allTypes: true } : {}),
       creature: this.isCreature(p), power: this.isCreature(p) ? this.powerOf(p) : 0, tags: this.tagCache(p.card.m),
     }));
   }
@@ -3582,7 +3622,8 @@ export class Table {
   active?: Player;
   fogged = false; // combat damage is prevented this turn
   ticks = 0; // logged actions so far (a cache key: nothing changes between two)
-  liveCache?: { tick: number; list: StaticHit[] };
+  liveCache?: { tick: number; list: StaticHit[]; types: StaticHit[] }; // types: the ones giving every creature type
+  typing = false; // working out who's every creature type (Player.everyType)
   onCache = new Map<Perm, { tick: number; list: StaticHit[] }>();
   computing = new Set<Perm>();
   extraTurns = new Map<Player, number>();
@@ -3731,12 +3772,15 @@ function opponentSeat(o: OpponentSpec, cards: Cards, scripts: Record<string, str
 }
 
 /** One game at a table: our deck in the first seat, then the fixed opponents in order. */
-export function playTable(deck: Deck, cards: Cards, seed: number, scripts: Record<string, string>, opponents: OpponentSpec[], turns = 12, seat: number | "rotate" = 1): GameResult {
+export function playTable(deck: Deck, cards: Cards, seed: number, scripts: Record<string, string>, opponents: OpponentSpec[], turns = 12, seat: number | "rotate" = 1, arrange?: (me: Player) => void): GameResult {
   const table = new Table(false);
   // Our seat in the turn order (1 = first): fixed, or rotating with the seed so every seat gets the same share.
   const n = opponents.length + 1;
   table.before = (seat === "rotate" ? (seed - 1) % n : Math.min(n, Math.max(1, seat)) - 1);
-  table.players.push(new Player(deck, cards, seed, scripts, { table }));
+  const me = new Player(deck, cards, seed, scripts, { table });
+  // For testing cards (rate.ts): change our library once the opening hand is kept.
+  if (arrange) { const setup = me.setup.bind(me); me.setup = () => { setup(); arrange(me); }; }
+  table.players.push(me);
   opponents.forEach((o, i) => table.players.push(opponentSeat(o, cards, scripts, table, i + 1)));
   return table.play(turns);
 }

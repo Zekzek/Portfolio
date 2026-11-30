@@ -2,7 +2,9 @@
   import { SIDEBOARD, alignedRows, groupDeck, isSideboard, mainEntries, sortEntries, type Group, manaCurve, pipCounts, typeCounts, type GroupBy, type SortBy } from "../lib/deck";
   import { STATUS_LABEL, countLabel } from "../lib/labels";
   import { href } from "../lib/route";
-  import { ApiError, editDeck, revertDeck } from "../lib/api";
+  import { ApiError, editDeck, loadRatings, revertDeck } from "../lib/api";
+  import { listKey } from "../lib/catalog";
+  import { drawResults, rate, type RatingsData } from "../lib/ratings";
   import { editable } from "../lib/connection.svelte";
   import { artCount, coverage, deckArt, proxyFor } from "../lib/proxies";
   import { BOX_STYLE_NAMES, boxLabel, boxStyles, shownBoxStyle } from "../lib/box";
@@ -58,6 +60,15 @@
     if (sortUsed === "score") return deck.scores?.[name] != null ? String(deck.scores[name]) : "–";
     return null;
   }
+
+  // What the simulator says each card does for the win rate: only for the list as it is now. The page works
+  // without them (an older server, or nothing uploaded yet).
+  let ratingsData = $state<RatingsData | null>(null);
+  $effect(() => { loadRatings().then((d) => (ratingsData = d)).catch(() => {}); });
+  const ratings = $derived.by(() => {
+    const run = ratingsData ? drawResults(ratingsData.runs, deck.id)[0] : undefined;
+    return new Map(run && run.list === listKey(deck) ? rate(run).map((r) => [r.name, r]) : []);
+  });
 
   // Editing: every change goes to the deck store with the version this page shows.
   let editing = $state(false);
@@ -406,7 +417,7 @@
         {#snippet tile(e: DeckEntry, from: string)}
           <li draggable={editable() && !busy} class:lifted={dragging?.card === e.name}
             ondragstart={(ev) => dragStart(ev, e.name, from)} ondragend={dragEnd}>
-            <CardTile entry={e} card={cards[e.name]} image={imageFor(e.name)} proxy={isProxy(e.name)} original={isFallback(e.name)} arts={artsOf(e.name)} back={backFor(e.name)} badge={badgeFor(e.name)} badgeTitle="Score from the deck notes" href={cardHref(e.name)} />
+            <CardTile entry={e} card={cards[e.name]} image={imageFor(e.name)} proxy={isProxy(e.name)} original={isFallback(e.name)} arts={artsOf(e.name)} back={backFor(e.name)} badge={badgeFor(e.name)} badgeTitle="Score from the deck notes" rating={ratings.get(e.name)} href={cardHref(e.name)} />
             {#if editing}<EditControls entry={e} category={from} categories={categoryNames} {busy} onEdit={(ops) => edit(ops)} />{/if}
           </li>
         {/snippet}

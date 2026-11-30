@@ -159,7 +159,7 @@ function token(script: string, n: Amount, tapped: boolean): Effect | null {
     const words = script.split("_").slice(3).filter((w) => !["flying", "deathtouch", "haste", "noblock", "vigilance", "trample", "lifelink", "reach", "menace", "sac", "a", "e"].includes(w));
     const type = (words[0] ?? "creature").replace(/^./, (c) => c.toUpperCase());
     const kw = combatKeywords(script.split("_").slice(3).map((w) => w.replace(/^./, (c) => c.toUpperCase())));
-    return { k: "token", n, power: Number(m[1]), toughness: Number(m[2]), type, tapped, ...(kw.length ? { kw } : {}), ...(script.split("_").includes("noblock") ? { cantBlock: true } : {}) };
+    return { k: "token", n, power: Number(m[1]), toughness: Number(m[2]), type, tapped, ...(kw.length ? { kw } : {}), ...(script.split("_").includes("noblock") ? { cantBlock: true } : {}), ...(script.split("_").includes("changeling") ? { allTypes: true } : {}) };
   }
   return null;
 }
@@ -759,8 +759,8 @@ const RUN_TRIGGERS = new Set(["ChangesZone", "ChangesZoneAll", "Phase", "Attacks
 const RUN_STATICS = new Set(["Continuous", "CantAttack", "CantBlock", "CantBlockBy", "ReduceCost", "RaiseCost"]);
 // Keywords the engine's rules check (combat, damage, targeting); others granted (provoke, protection) do nothing yet.
 const RUN_KEYWORDS = new Set(["Deathtouch", "Double Strike", "First Strike", "Flying", "Haste", "Hexproof", "Indestructible", "Lifelink",
-  "Menace", "Reach", "Shroud", "Trample", "Vigilance", "Changeling"]);
-const RUN_CONTINUOUS = new Set(["AddPower", "AddToughness", "AddKeyword", "AddTrigger", "AddStaticAbility", "AddAbility", "Goad"]);
+  "Menace", "Reach", "Shroud", "Trample", "Vigilance"]);
+const RUN_CONTINUOUS = new Set(["AddPower", "AddToughness", "AddKeyword", "AddTrigger", "AddStaticAbility", "AddAbility", "AddAllCreatureTypes", "Goad"]);
 
 /** What of a card's triggers and statics the interpreter can't run. `oldGaps`: statics the slot readers left out
  *  (some, like extra land drops or Panharmonicon, are rules of their own that the slot reader handles). */
@@ -799,7 +799,7 @@ function genericStatics(face: Face): GenStatic[] {
 }
 
 function compileStatic(s: Params, face: Face, depth = 0): GenStatic | null {
-  if (s.AffectedZone && s.AffectedZone !== "Battlefield") return null;
+  if (s.AffectedZone && s.AffectedZone !== "Battlefield" && !s.AddAllCreatureTypes) return null;
   if (s.Affected === "You" || s.Affected === "Player" || s.Affected === "Opponent") return null;
   if (s.Mode === "Continuous" && (s.MayPlay || s.AdjustLandPlays || s.SetMaxHandSize)) return null;
   if (s.AddTrigger && /IsCommander/.test(s.Affected ?? "")) return null;
@@ -918,7 +918,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
   if (face.loyalty && /^\d+$/.test(face.loyalty)) m.loyalty = Number(face.loyalty);
   if (kw.some((k) => /^Buyback:Sac<1\/Land>/.test(k))) m.buybackSacLand = true;
   if (kw.includes("Defender")) m.canAttack = false;
-  if (kw.includes("Changeling") && !m.subtypes.includes("Shapeshifter")) m.subtypes = [...m.subtypes, "Shapeshifter"];
+  m.allTypes = kw.includes("Changeling") || undefined;
   for (const k of kw) {
     // "This creature enters prepared."
     const er = /^ETBReplacement:\w+:(\w+)/.exec(k);
@@ -1028,6 +1028,8 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       if (c.other) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
       if ((a.$api === "Pump" || a.$api === "Animate") && !c.discard && !c.life) {
         const fx = chain(a, face).effects;
+        const makesCreature = a.$api !== "Animate" || (!a.ValidTgts && (a.Power != null || /Creature/.test(a.Types ?? "")));
+        if (!makesCreature) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME|NICKNAME/g, "~")); continue; }
         if (fx.some((e) => e.k === "forge" || e.k === "pump")) {
           m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME|NICKNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, effects: fx, use: a.$api === "Animate" ? "main" : "combat" });
           continue;
@@ -1037,7 +1039,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
         m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME|NICKNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, effects: r.effects, use: "interact" });
         continue;
       }
-      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare" || e.k === "impulse" || (e.k === "token" && !c.sacSelf && !c.tap));
+      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare" || e.k === "impulse" || (e.k === "token" && !c.sacSelf && (!c.tap || !face.types.includes("Creature"))));
       // A cost of tapping other creatures (Harmonized Trio) isn't simulated: leave those abilities out.
       if (/tapXType/.test(a.Cost ?? "")) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
       if (useful && !r.hold) m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, ...(c.sacTreasure ? { sacTreasure: true } : {}), effects: r.effects });
@@ -1180,6 +1182,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
 
   for (const s of face.statics) {
     const desc = (s.Description ?? s.Mode ?? "").replace(/CARDNAME|NICKNAME/g, "~");
+    if (s.Mode === "Continuous" && s.Affected === "Land.YouCtrl" && /^(AllBasicLandType|Plains & Island & Swamp & Mountain & Forest)$/.test(s.AddType ?? "")) { m.landsEveryType = true; continue; }
     if (s.Mode === "Continuous" && s.Goad === "True" && s.Affected) {
       m.goad = { affected: affectedType(s.Affected.replace(/powerLT\w+/, "")) || "Creature", ...(/OppCtrl/.test(s.Affected) ? { oppOnly: true } : {}), ...(/powerLT/.test(s.Affected) ? { powerBelow: true } : {}) };
       if (!s.AddPower) continue;

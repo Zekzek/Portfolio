@@ -37,7 +37,7 @@ export type Effect =
   | { k: "treasure"; n: Amount; tapped?: boolean }
   | { k: "gold"; n: Amount }
   | { k: "mana"; n: Amount } // add mana of any colour (floating)
-  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean; kw?: string[]; each?: boolean; cantBlock?: boolean } // each: every player gets them (Koloth)
+  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean; kw?: string[]; each?: boolean; cantBlock?: boolean; allTypes?: boolean } // each: every player gets them (Koloth); allTypes: changeling
   | { k: "landFromHand" }
   | { k: "bounceLand" }
   | { k: "mill"; n: number }
@@ -180,7 +180,9 @@ export interface Model {
   cost: Cost;
   mv: number;
   types: string[]; // front face card types
+  dead?: boolean; // a blank for testing cards (rate.ts): discarded first, never searched for or returned
   subtypes: string[];
+  allTypes?: boolean; // changeling: every creature type, in every zone (even a noncreature card: Nameless Inversion)
   colors: Color[];
   power: number;
   toughness: number;
@@ -203,6 +205,7 @@ export interface Model {
   extraLands: number;
   landsFromGraveyard: boolean;
   landsFromTop: boolean;
+  landsEveryType?: boolean; // our lands are every basic land type (Dryad of the Ilysian Grove)
   landsUntapped: boolean;
   reducers: Reducer[];
   affinity?: string; // "artifact", "Sliver"
@@ -497,6 +500,7 @@ export function model(card: Card, opts: { chosenType?: string } = {}): Model {
     mv: card.cmc ?? 0,
     types,
     subtypes: subs.split(" ").filter(Boolean),
+    ...(/^Changeling\b/m.test(card.oracle_text ?? "") ? { allTypes: true } : {}),
     colors: (card.colors ?? []) as Color[],
     power: Number(/\d+/.exec(card.power ?? "")?.[0] ?? 0),
     toughness: Number(/\d+/.exec(card.toughness ?? "")?.[0] ?? 0),
