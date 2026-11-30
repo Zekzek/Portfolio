@@ -79,6 +79,9 @@ export type Effect =
   | { k: "transform" } // a Saga becomes its back face (Fable: Reflection of Kiki-Jiki)
   | { k: "untap"; who: "all" | "others" | "self"; first?: boolean } // untap our creatures (all, all but this one, or this one)
   | { k: "extraCombat"; first?: boolean } // an additional combat phase after this one (first: only from the first combat)
+  // A step of a Forge script run as written by the engine's own handler for its type (Pump, Animate, Attach, Fight,
+  // Goad, Tap, TapAll, Reanimate, BounceOwn), with its parameters and the card's SVars.
+  | { k: "forge"; api: string; p: Record<string, string>; svars: Record<string, string> }
   | { k: "faceDamage"; n: Amount; who: "defender" | "each" }; // damage to the player being attacked (Hellrider), or to each opponent
 
 /** What a removal spell can hit. */
@@ -160,6 +163,8 @@ export interface Activated {
   sacCreature?: boolean; // costs sacrificing a creature (Perilous Forays)
   sacTreasure?: boolean; // costs sacrificing a Treasure (Professional Face-Breaker)
   level?: number; // a Class level this unlocks
+  use?: "combat" | "main" | "interact"; // a pump to use in combat (Zask's deathtouch), an Animate before combat (Firdoch Core),
+  // or an ability aimed at the table (fight, goad, reanimate) used when it's worth it, like an interaction spell
 }
 
 export interface Reducer {
@@ -298,7 +303,7 @@ export function combatKeywords(kws: string[]): string[] {
 /** Effects that only do something to other players (removal, wipes, counters, drains). */
 export function interactive(m: Model): boolean {
   const all = [...m.spell, ...m.etb];
-  return all.some((e) => e.k === "removal" || e.k === "wipe" || e.k === "counter" || e.k === "drain" || e.k === "faceDamage");
+  return all.some((e) => e.k === "removal" || e.k === "wipe" || e.k === "counter" || e.k === "drain" || e.k === "faceDamage" || (e.k === "forge" && ["Fight", "Tap", "TapAll", "Goad", "Reanimate"].includes(e.api)));
 }
 
 const NUM: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };

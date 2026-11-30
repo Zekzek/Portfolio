@@ -5,7 +5,7 @@
 // Every choice with alternatives is written to the turn log, so the log can be checked by hand.
 import type { Cards, Deck } from "../types.ts";
 import { ANY, colorsOf, costText, costValue, maxX, pay, potential, type Color, type Cost, type ManaAbility, type Source } from "./mana.ts";
-import { BASIC_TYPES, interactive, model, type Opp, type Amount, type CardFilter, type Effect, type GenStatic, type GenTrigger, type LandFilter, type LandModel, type Model, type TargetSpec } from "./tagger.ts";
+import { BASIC_TYPES, interactive, model, type Opp, type Activated, type Amount, type CardFilter, type Effect, type GenStatic, type GenTrigger, type LandFilter, type LandModel, type Model, type TargetSpec } from "./tagger.ts";
 import { forgeModel } from "./forge.ts";
 
 // of: the card whose adventure/omen half this is; prepFrom: the prepared creature (its uid) whose spell copy this is
@@ -30,6 +30,9 @@ interface Perm {
   tempToughness?: number;
   unblockable?: boolean; // this turn (Alora)
   attacking?: boolean; // in the combat going on
+  tempKw?: string[]; // keywords until end of turn ("gains deathtouch until end of turn")
+  anim?: { power: number; toughness: number; types: string[]; keywords: string[]; eot: boolean }; // Animate (Firdoch Core)
+  goadedBy?: Player; // goaded by an effect, until that player's next turn
   blocking?: boolean;
   castFrom?: string; // the zone its spell was cast from ("Hand", "Graveyard", "Command", "Exile")
   enteredFrom?: string; // the zone it entered the battlefield from
@@ -266,6 +269,7 @@ export class Player {
   bonusLands = 0; // additional land drops this turn (Sword of Forge and Frontier)
   poison = 0;
   trigCard?: { card: GameCard; owner: Player }; // the card a table trigger is about (Zask: the Insect that died)
+  trigPerm?: Perm; // the permanent a trigger is about ("attach it to that creature")
   library: GameCard[] = [];
   hand: GameCard[] = [];
   graveyard: GameCard[] = [];
@@ -374,7 +378,7 @@ export class Player {
     for (const c of this.hand.slice(this.hand.length - got.length)) this.table.fire({ kind: "draw", player: this, card: c });
   }
   private onBattlefield(pred: (m: Model) => boolean) { return this.bf.filter((p) => pred(p.card.m)); }
-  private isCreature(p: Perm) { return p.token === "creature" || (p.card.m.types.includes("Creature") && !p.asLand); }
+  private isCreature(p: Perm) { return !!p.anim?.types.includes("Creature") || p.token === "creature" || (p.card.m.types.includes("Creature") && !p.asLand); }
   private artifacts() { return this.bf.filter((p) => p.card.m.types.includes("Artifact") || p.token === "Treasure" || p.token === "Gold").length; }
   private lands() { return this.bf.filter((p) => p.asLand); }
   private landTypes(p: Perm): string[] {
@@ -711,11 +715,11 @@ export class Player {
     if (this.hand.includes(card)) this.hand = this.hand.filter((c) => c !== card);
   }
 
-  private enter(card: GameCard, tapped = false, origin = "Stack") {
+  private enter(card: GameCard, tapped = false, origin = "Stack", owner: Player = this) {
     const m = card.m;
     const castFrom = origin === "Stack" ? this.castingFrom : undefined;
     this.castingFrom = undefined;
-    const p: Perm = { uid: card.uid, card, owner: this, tapped, sick: true, power: m.power, toughness: m.toughness, ...(m.loyalty ? { loyalty: m.loyalty } : {}), ...(m.chapters ? { lore: 1 } : {}), enteredFrom: origin === "Stack" ? castFrom ?? "Hand" : origin, ...(castFrom ? { castFrom } : {}) };
+    const p: Perm = { uid: card.uid, card, owner, tapped, sick: true, power: m.power, toughness: m.toughness, ...(m.loyalty ? { loyalty: m.loyalty } : {}), ...(m.chapters ? { lore: 1 } : {}), enteredFrom: origin === "Stack" ? castFrom ?? "Hand" : origin, ...(castFrom ? { castFrom } : {}) };
     this.bf.push(p);
     this.table.ticks++;
     if (m.entersPrepared) this.setPrepared(p, "enters prepared");
@@ -818,7 +822,7 @@ export class Player {
   private powerOf(p: Perm): number {
     const m = p.card.m;
     const c = this.ctl(p);
-    let pw = p.power + (p.tempPower ?? 0);
+    let pw = (p.anim ? p.anim.power : p.power) + (p.tempPower ?? 0);
     if (m.powerFrom) pw = m.powerFrom.startsWith("+") ? p.power + c.count(m.powerFrom.slice(1), m.name) : c.count(m.powerFrom, m.name);
     for (const q of c.bf) {
       if (q.card.m.generic) continue; // its statics are read as written (staticPT)
@@ -851,7 +855,7 @@ export class Player {
   /** Toughness right now: printed plus counters, lords and damage already marked. */
   private toughnessOf(p: Perm): number {
     const m = p.card.m;
-    let t = p.toughness + (p.tempToughness ?? 0);
+    let t = (p.anim ? p.anim.toughness : p.toughness) + (p.tempToughness ?? 0);
     for (const q of this.ctl(p).bf) for (const pump of q.card.m.generic ? [] : q.card.m.pumps ?? []) {
       if (pump.other && q === p) continue;
       if ((pump.toughness || pump.perCount) && this.pumpHits(pump, m) && this.pumpLive(pump, this.ctl(p))) t += (pump.toughness ?? 0) + this.perCount(pump);
@@ -865,7 +869,7 @@ export class Player {
     if (kw === "Haste" ? m.haste || !!p.borrowed : kw === "Lifelink" ? m.lifelink : m.doubleStrike) return true;
     if (kw === "Lifelink" && this.ctl(p).bf.some((q) => q.card.m.grantLifelink && (m.subtypes.includes(q.card.m.grantLifelink) || m.subtypes.includes("Shapeshifter")))) return true;
     if (kw === "Haste" && !m.generic && m.hasteIfOppLife != null && this.ctl(p).opps.some((q) => q.life <= m.hasteIfOppLife!)) return true;
-    if (this.staticKeywords(p).includes(kw)) return true;
+    if (this.staticKeywords(p).includes(kw) || p.tempKw?.includes(kw) || p.anim?.keywords.includes(kw)) return true;
     return this.ctl(p).bf.some((q) => !q.card.m.generic && (
       (q.attachedTo === p.uid && q.card.m.equipKeywords?.includes(kw)) ||
       (q.card.m.pumps ?? []).some((pump) => pump.keywords?.includes(kw) && this.pumpHits(pump, m))));
@@ -876,7 +880,7 @@ export class Player {
     if (k === "Double Strike" || k === "Haste" || k === "Lifelink") return this.has(p, k);
     if (p.card.m.kw?.includes(k)) return true;
     const m = p.card.m;
-    if (this.staticKeywords(p).includes(k)) return true;
+    if (this.staticKeywords(p).includes(k) || p.tempKw?.includes(k) || p.anim?.keywords.includes(k)) return true;
     return this.ctl(p).bf.some((q) => !q.card.m.generic && ((q.attachedTo === p.uid && q.card.m.equipKeywords?.includes(k)) || (q.card.m.pumps ?? []).some((pump) => pump.keywords?.includes(k) && this.pumpHits(pump, m))));
   }
 
@@ -1143,6 +1147,10 @@ export class Player {
       if (e.k === "removal") { const t = this.bestTarget(e); best = Math.max(best, t ? t.value - this.policy.removalMin : -1); }
       else if (e.k === "wipe") best = Math.max(best, (e.how === "shrink" ? this.wipeValue(e, this.shrinkX(e)) : this.wipeValue(e)) - this.policy.wipeAt);
       else if (e.k === "drain" || (e.k === "faceDamage" && e.who === "each")) best = Math.max(best, this.amount(e.n, m.name) * this.opps.length - 1);
+      else if (e.k === "forge" && e.api === "Fight") { const mine = this.bestOwn(this.bf); best = Math.max(best, mine ? Math.max(0, ...this.opps.flatMap((q) => q.creatures().filter((x) => this.powerOf(mine) >= q.toughnessOf(x)).map((x) => q.permValue(x)))) - this.policy.removalMin : -1); }
+      else if (e.k === "forge" && (e.api === "Tap" || e.api === "TapAll")) best = Math.max(best, -1);
+      else if (e.k === "forge" && e.api === "Goad") best = Math.max(best, this.opps.reduce((n, q) => n + q.creatures().reduce((k, x) => k + q.powerOf(x), 0), 0) * 0.3 - this.policy.removalMin);
+      else if (e.k === "forge" && e.api === "Reanimate") best = Math.max(best, Math.max(0, ...this.table.players.flatMap((q) => q.graveyard.filter((c) => c.m.types.includes("Creature")).map((c) => c.m.mv + c.m.power))) - this.policy.removalMin);
     }
     return best;
   }
@@ -1778,6 +1786,7 @@ export class Player {
           this.say(`  ${from}: an additional combat after this one`);
           break;
         case "extraTurn": this.table.extraTurns.set(this, (this.table.extraTurns.get(this) ?? 0) + 1); this.say(`  ${from}: an extra turn after this one`); break;
+        case "forge": this.runForge(e, from, src); break;
         case "fog": this.table.fogged = true; this.say(`  ${from}: combat damage is prevented this turn`); break;
         case "wipe": this.wipe(e, from); break;
         case "counter": break; // only as an answer (tryCounter)
@@ -2200,6 +2209,8 @@ export class Player {
         if (fetchesLand && !this.library.some((c) => c.m.land)) continue;
         const fills = a.effects.every((e) => e.k === "mill" || e.k === "surveil");
         if (fills && (!eot || !this.statics().fromGraveyard)) continue;
+        if (a.use === "interact") { if (this.table.solo || this.interactionScore({ ...p.card.m, spell: a.effects, etb: [] }) < 0) continue; }
+        else if (a.use) continue; // combat tricks and animating have their own moments
         const tutors = a.effects.some((e) => e.k === "tutor");
         if (tutors && !this.canFind(a.effects)) continue;
         if (a.sacTreasure || a.effects.some((e) => e.k === "impulse")) continue; // in the main phase (tutorMain)
@@ -2216,7 +2227,7 @@ export class Player {
           this.say(`  Sacrifice ${t.card.name}`);
           this.sacrificePerm(t, p.card.name);
         }
-        this.resolve(a.effects, p.card.name);
+        this.resolve(a.effects, p.card.name, 0, p);
         return true;
       }
     }
@@ -2238,6 +2249,7 @@ export class Player {
         continue;
       }
       if (this.tutorMain()) continue;
+      if (label === "main 1" && this.animateForCombat()) continue;
       if (label === "main 1" && this.equip()) continue;
       if (label === "main 2" && this.activate(false)) continue;
       break;
@@ -2648,6 +2660,8 @@ export class Player {
     if (!t.effects.length) return;
     if (ev.kind === "damage" || ev.kind === "damageOnce" || ev.kind === "life") this.lastDamage = ev.amount;
     const before = this.trigCard;
+    const beforePerm = this.trigPerm;
+    this.trigPerm = ev.kind === "zone" ? ev.perm : ev.kind === "attacks" ? ev.attacker : ev.kind === "sac" ? ev.perm : ev.kind === "damage" ? ev.source ?? ev.target.perm : undefined;
     if (ev.kind === "zone" && ev.from === "Battlefield" && ev.perm && !ev.perm.token) this.trigCard = { card: ev.card, owner: ev.perm.owner };
     const P = t.p;
     const why = ev.kind === "zone" && ev.to === "Battlefield" ? (ev.perm?.asLand && /Land/.test(P.ValidCard ?? "") ? " (landfall)" : "")
@@ -2661,6 +2675,7 @@ export class Player {
       : ev.kind === "life" ? " (life gained)" : ev.kind === "sac" ? " (sacrifice)" : ev.kind === "draw" ? ` (${ev.player.name} drew)` : "";
     this.resolve(t.effects, `${host.card.name}${why}`, 0, host);
     this.trigCard = before;
+    this.trigPerm = beforePerm;
   }
 
   // ---------- rules: static abilities ----------
@@ -2785,6 +2800,226 @@ export class Player {
     return this.staticsOn(p).flatMap((e) => e.s.grantTriggers ?? []);
   }
 
+  // ---------- rules: effects run as written ----------
+  /** A number a script step names: "3", "+2", "-X" (an SVar), "Double" (of the target's power). */
+  private stepNum(v: string | undefined, e: { svars: Record<string, string> }, src?: Perm): number {
+    if (!v) return 0;
+    const m = /^([+-]?)(\d+|[A-Za-z]\w*)$/.exec(v);
+    if (!m) return 0;
+    const n = /^\d+$/.test(m[2]) ? Number(m[2]) : this.svarValue(m[2], { h: src, s: { svars: e.svars } });
+    return m[1] === "-" ? -n : n;
+  }
+  /** "Self", "Targeted", "TriggeredCard", "Equipped": the permanents a step's Defined$ names. */
+  private definedPerms(def: string | undefined, src: Perm | undefined, target?: Perm): Perm[] {
+    const d = def ?? "Self";
+    if (/^(Self|Card\.Self)$/.test(d)) return src && this.ctl(src).bf.includes(src) ? [src] : [];
+    if (/^(Targeted|ParentTarget)/.test(d)) return target ? [target] : [];
+    if (/^Triggered(Card|Attacker|Object)/.test(d)) return this.trigPerm && this.ctl(this.trigPerm).bf.includes(this.trigPerm) ? [this.trigPerm] : [];
+    if (/^(Equipped|Enchanted|Attached)/.test(d)) { const c = src ? this.bf.find((q) => q.uid === src.attachedTo) : undefined; return c ? [c] : []; }
+    return [];
+  }
+  /** Permanents on any battlefield a step's filter allows, from `src`'s point of view (with hexproof and shroud). */
+  private candidates(valid: string, src: Perm | undefined): Perm[] {
+    const out: Perm[] = [];
+    for (const q of this.table.players) if (q.alive) for (const x of q.bf) {
+      if (!this.valid(valid, { perm: x }, src, this)) continue;
+      if (q !== this && (this.kw(x, "Hexproof") || this.kw(x, "Shroud"))) continue;
+      if (q === this && this.kw(x, "Shroud")) continue;
+      out.push(x);
+    }
+    return out;
+  }
+  /** Our best attacker now (for pumps and fights): untapped, able to attack, biggest. */
+  private bestOwn(list: Perm[]): Perm | undefined {
+    return list.filter((x) => this.ctl(x) === this && this.isCreature(x)).sort((a, b) => Number(a.tapped) - Number(b.tapped) || this.powerOf(b) - this.powerOf(a))[0];
+  }
+
+  /** Run one Forge step by its type, choosing targets the way a player would. */
+  private runForge(e: Extract<Effect, { k: "forge" }>, from: string, src?: Perm): void {
+    const P = e.p;
+    switch (e.api) {
+      case "Pump": {
+        const att = P.NumAtt === "Double" ? null : this.stepNum(P.NumAtt, e, src);
+        const def = this.stepNum(P.NumDef, e, src);
+        const kws = (P.KW ?? "").split(" & ").filter(Boolean);
+        const curse = !!P.IsCurse || (att ?? 0) < 0 || def < 0;
+        let targets: Perm[];
+        if (P.ValidTgts) {
+          const c = this.candidates(P.ValidTgts, src);
+          const pick = curse
+            ? c.filter((x) => this.ctl(x) !== this && this.isCreature(x)).sort((a, b) => (def < 0 && this.toughnessOf(b) <= -def ? 1 : 0) - (def < 0 && this.toughnessOf(a) <= -def ? 1 : 0) || this.ctl(b).permValue(b) - this.ctl(a).permValue(a))[0]
+            : (this.combatPick && c.includes(this.combatPick) ? this.combatPick : this.bestOwn(c));
+          targets = pick ? [pick] : [];
+        } else targets = this.definedPerms(P.Defined, src);
+        for (const t of targets) {
+          const c = this.ctl(t);
+          const a = att == null ? c.powerOf(t) : att;
+          if (P.Duration === "Permanent") { t.power += a; t.toughness += def; }
+          else { t.tempPower = (t.tempPower ?? 0) + a; t.tempToughness = (t.tempToughness ?? 0) + def; }
+          if (kws.length) t.tempKw = [...(t.tempKw ?? []), ...kws];
+          this.say(`  ${from}: ${t.card.name} ${a || def ? `${a >= 0 ? "+" : ""}${a}/${def >= 0 ? "+" : ""}${def}` : ""}${kws.length ? `${a || def ? ", " : ""}gains ${kws.join(", ")}` : ""}${P.Duration === "Permanent" ? "" : " until end of turn"}`);
+        }
+        break;
+      }
+      case "Animate": {
+        const targets = P.ValidTgts ? [this.bestOwn(this.candidates(P.ValidTgts, src)) ?? this.candidates(P.ValidTgts, src)[0]].filter(Boolean) as Perm[] : this.definedPerms(P.Defined, src);
+        const types = (P.Types ?? "").split(",").filter(Boolean);
+        // Only becoming a creature (or a new size) matters here; "gains all creature types" doesn't.
+        if (P.Power == null && !types.includes("Creature") && !P.Keywords) break;
+        for (const t of targets) {
+          const pw = P.Power != null ? this.stepNum(P.Power, e, src) : t.power;
+          const tg = P.Toughness != null ? this.stepNum(P.Toughness, e, src) : t.toughness;
+          t.anim = { power: pw, toughness: tg, types: this.isCreature(t) && !types.includes("Creature") ? ["Creature", ...types] : types, keywords: (P.Keywords ?? "").split(" & ").filter(Boolean), eot: P.Duration !== "Permanent" };
+          this.table.ticks++;
+          this.say(`  ${from}: ${t.card.name} becomes a ${pw}/${tg} ${t.anim.types.join(" ")}${t.anim.eot ? " until end of turn" : ""}`);
+        }
+        break;
+      }
+      case "Attach": {
+        // "Attach ~ to that creature" (Ronin Warclub), "to target creature you control".
+        const eq = src && this.bf.includes(src) && !P.IsCurse ? src : undefined;
+        const to = P.Defined ? this.definedPerms(P.Defined, src)[0] : P.ValidTgts ? this.bestOwn(this.candidates(P.ValidTgts, src)) : undefined;
+        if (!eq || !to || !this.isCreature(to)) break;
+        eq.attachedTo = to.uid;
+        this.table.ticks++;
+        this.say(`  ${from}: attached to ${to.card.name}`);
+        break;
+      }
+      case "Fight": {
+        // Our creature (itself, or our best) fights the opponent's creature it does best against.
+        const mine = this.definedPerms(P.Defined, src).filter((x) => this.isCreature(x))[0] ?? this.bestOwn(this.bf);
+        if (!mine) break;
+        const theirs = this.candidates(P.ValidTgts ?? "Creature.OppCtrl", src).filter((x) => this.ctl(x) !== this && this.isCreature(x))
+          .map((x) => ({ x, kills: this.powerOf(mine) >= this.toughnessOf(x) || this.kw(mine, "Deathtouch"), dies: this.ctl(x).powerOf(x) >= this.toughnessOf(mine) || this.ctl(x).kw(x, "Deathtouch") }))
+          .filter((o) => o.kills).sort((a, b) => Number(a.dies) - Number(b.dies) || this.ctl(b.x).permValue(b.x) - this.ctl(a.x).permValue(a.x))[0];
+        if (!theirs) { this.say(`  ${from}: nothing worth fighting`); break; }
+        const t = theirs.x;
+        const tc = this.ctl(t);
+        this.say(`  ${from}: ${mine.card.name} fights ${t.card.name} (${tc.name})`);
+        t.damage = (t.damage ?? 0) + this.powerOf(mine);
+        if (this.kw(mine, "Deathtouch")) t.deathtouched = true;
+        mine.damage = (mine.damage ?? 0) + tc.powerOf(t);
+        if (tc.kw(t, "Deathtouch")) mine.deathtouched = true;
+        this.table.sweep("fight");
+        break;
+      }
+      case "Goad": {
+        const all = /^Valid /.test(P.Defined ?? "") ? this.candidates(P.Defined!.slice(6), src) : P.ValidTgts ? [this.candidates(P.ValidTgts, src).filter((x) => this.ctl(x) !== this && this.isCreature(x)).sort((a, b) => this.ctl(b).powerOf(b) - this.ctl(a).powerOf(a))[0]].filter(Boolean) as Perm[] : [];
+        const theirs = all.filter((x) => this.ctl(x) !== this && this.isCreature(x));
+        for (const x of theirs) x.goadedBy = this;
+        if (theirs.length) this.say(`  ${from}: goads ${summarize(theirs.map((x) => x.card.name))}`);
+        break;
+      }
+      case "Tap":
+      case "TapAll": {
+        // Tap the opponents' creature that matters most now: a blocker on our turn, an attacker on theirs.
+        const valid = e.api === "TapAll" ? P.ValidCards ?? "Creature" : P.ValidTgts ?? "Creature.OppCtrl";
+        let c = this.candidates(valid, src).filter((x) => this.ctl(x) !== this && !x.tapped);
+        if (e.api === "TapAll" && P.ValidTgts === "Player") {
+          // "Tap all creatures target player controls": the opponent with the most untapped power.
+          const by = this.opps.map((q) => ({ q, n: c.filter((x) => this.ctl(x) === q).reduce((n, x) => n + q.powerOf(x), 0) })).sort((a, b) => b.n - a.n)[0];
+          c = by ? c.filter((x) => this.ctl(x) === by.q) : [];
+        }
+        const ts = e.api === "TapAll" ? c : c.sort((a, b) => this.ctl(b).permValue(b) - this.ctl(a).permValue(a)).slice(0, 1);
+        for (const x of ts) x.tapped = true;
+        if (ts.length) this.say(`  ${from}: taps ${summarize(ts.map((x) => x.card.name))}`);
+        break;
+      }
+      case "Reanimate": {
+        // The best creature card in any graveyard it allows, onto the battlefield under our control.
+        const valid = P.ValidTgts ?? P.ChangeType ?? "Creature";
+        const opts = this.table.players.filter((q) => q.alive).flatMap((q) => q.graveyard.filter((c) => this.valid(valid, { card: c, owner: q, ctl: q }, src, this)).map((c) => ({ c, q })));
+        const pick = opts.sort((a, b) => b.c.m.mv + b.c.m.power - (a.c.m.mv + a.c.m.power))[0];
+        if (!pick) { this.say(`  ${from}: nothing to return`); break; }
+        pick.q.graveyard = pick.q.graveyard.filter((c) => c !== pick.c);
+        this.say(`  ${from}: returns ${pick.c.name}${pick.q !== this ? ` from ${pick.q.name}'s graveyard` : ""} to the battlefield`);
+        this.enter(pick.c, P.Tapped === "True", "Graveyard", pick.q);
+        if (P.WithCountersAmount) { const x = this.bf.find((q) => q.card === pick.c); if (x) { x.power += Number(P.WithCountersAmount) || 0; x.toughness += Number(P.WithCountersAmount) || 0; } }
+        break;
+      }
+      case "BounceOwn": {
+        // Return one of ours worth playing again (something that does a lot as it enters), else nothing.
+        const c = this.candidates(P.ValidTgts!, src).filter((x) => this.ctl(x) === this && !x.token && x !== src && !this.isCommander(x));
+        const pick = c.map((x) => ({ x, v: (x.card.m.triggers ?? []).filter((t) => t.mode === "ChangesZone" && t.p.ValidCard === "Card.Self" && t.p.Destination === "Battlefield").length + (x.card.m.entersPrepared ? 1 : 0) }))
+          .filter((o) => o.v > 0).sort((a, b) => b.v - a.v)[0];
+        if (!pick) break;
+        this.removePerm(pick.x, "bounce", from, this, false);
+        break;
+      }
+    }
+  }
+
+  /** In the main phase before combat: animate a permanent that can then attack (Firdoch Core), with spare mana. */
+  private animateForCombat(): boolean {
+    if (this.table.solo && this.turn < 2) return false;
+    for (const p of this.bf) {
+      if (this.isCreature(p) || p.sick || p.tapped) continue;
+      for (const a of p.card.m.activated) {
+        if (a.use !== "main" || a.tap || p.usedImpulse) continue;
+        if (!a.effects.some((e) => e.k === "forge" && e.api === "Animate" && !e.p.ValidTgts && (e.p.Power != null || /Creature/.test(e.p.Types ?? "")))) continue;
+        const pm = pay(this.sources().filter((x) => x.id !== String(p.uid)), a.cost);
+        if (!pm) continue;
+        const reserve = this.table.solo ? null : this.reserveCost();
+        if (reserve) { const used = new Set(pm.used.map((x) => x.id)); if (!pay(this.sources().filter((x) => !used.has(x.id) && x.id !== String(p.uid)), reserve)) continue; }
+        p.usedImpulse = true;
+        this.say(`Activate ${p.card.name} for ${costText(a.cost)}: ${a.label.split(". ")[0]}`);
+        this.spend(pm, a.cost);
+        this.resolve(a.effects, p.card.name, 0, p);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** After blocks: a pump ability that turns a block around (our attacker kills its blocker or lives), or adds
+   *  the damage for a kill (Zask's +1/+0 and deathtouch, Firewake Sliver, Battlefly Swarm). Spare mana only. */
+  private combatPick?: Perm;
+  private combatTricks(attackers: Perm[], blocks: Map<Perm, Perm[]>, q: Player) {
+    for (let k = 0; k < 4; k++) {
+      let best: { p: Perm; a: Activated; target: Perm; gain: number } | null = null;
+      for (const p of this.bf) for (const a of p.card.m.activated) {
+        if (a.use !== "combat" || (a.tap && (p.tapped || (this.isCreature(p) && p.sick)))) continue;
+        if (!pay(this.sources().filter((x) => x.id !== String(p.uid)), a.cost)) continue;
+        const fx = a.effects.find((e) => e.k === "forge" && e.api === "Pump") as Extract<Effect, { k: "forge" }> | undefined;
+        const self = a.effects.find((e) => e.k === "pump" && e.who === "self");
+        for (const t of attackers) {
+          if (!this.bf.includes(t)) continue;
+          if (fx && fx.p.ValidTgts && !this.valid(fx.p.ValidTgts, { perm: t }, p, this)) continue;
+          if (fx && !fx.p.ValidTgts && t !== p) continue;
+          if (!fx && (!self || t !== p)) continue;
+          if (a.sacSelf && t === p) continue;
+          const bl = blocks.get(t) ?? [];
+          const before = this.fight(t, bl, false);
+          const save = { pw: t.tempPower, tg: t.tempToughness, kw: t.tempKw };
+          const att = fx ? (fx.p.NumAtt === "Double" ? this.powerOf(t) : this.stepNum(fx.p.NumAtt, fx, p)) : self && self.k === "pump" && typeof self.n === "number" ? self.n : 0;
+          const def = fx ? this.stepNum(fx.p.NumDef, fx, p) : self && self.k === "pump" ? self.toughness ?? 0 : 0;
+          t.tempPower = (t.tempPower ?? 0) + att; t.tempToughness = (t.tempToughness ?? 0) + def;
+          if (fx?.p.KW) t.tempKw = [...(t.tempKw ?? []), ...fx.p.KW.split(" & ")];
+          this.table.ticks++;
+          const after = this.fight(t, bl, false);
+          t.tempPower = save.pw; t.tempToughness = save.tg; t.tempKw = save.kw;
+          this.table.ticks++;
+          let gain = 0;
+          if (before.aDies && !after.aDies) gain += this.permValue(t);
+          for (const b of after.bDie) if (!before.bDie.includes(b)) gain += q.permValue(b);
+          const extra = after.through - before.through;
+          if (extra > 0 && !bl.length) gain += extra * (q.life <= after.through + attackers.filter((x) => x !== t && !(blocks.get(x)?.length)).reduce((n, x) => n + this.fight(x, [], false).through, 0) ? 5 : 0.3);
+          if (a.sacSelf) gain -= this.permValue(p);
+          if (gain > 1 && (!best || gain > best.gain)) best = { p, a, target: t, gain };
+        }
+      }
+      if (!best) return;
+      const pm = pay(this.sources().filter((x) => x.id !== String(best!.p.uid)), best.a.cost)!;
+      this.say(`  Activate ${best.p.card.name}${costValue(best.a.cost) ? ` for ${costText(best.a.cost)}` : ""} on ${best.target.card.name}`);
+      this.spend(pm, best.a.cost);
+      if (best.a.tap) best.p.tapped = true;
+      this.combatPick = best.target;
+      if (best.a.sacSelf) this.sacrificePerm(best.p, best.p.card.name);
+      this.resolve(best.a.effects, best.p.card.name, 0, best.p);
+      this.combatPick = undefined;
+    }
+  }
+
   /** A slot's effects, run by the old way: for a card read from a script only what isn't a trigger (staticFx). */
   private fx(m: Model, k: "etb" | "equippedAttack" | "equippedHit"): Effect[] {
     if (m.generic) return m.staticFx?.[k] ?? [];
@@ -2845,6 +3080,7 @@ export class Player {
       }
     }
     for (const e of this.staticsOn(p)) if (e.s.p.Goad === "True" && !out.includes(e.c)) out.push(e.c);
+    if (p.goadedBy?.alive && !out.includes(p.goadedBy)) out.push(p.goadedBy);
     return out;
   }
 
@@ -2889,6 +3125,7 @@ export class Player {
     for (const bs of blocks.values()) for (const b of bs) b.blocking = true;
     const blocked = [...blocks.entries()].map(([a, bs]) => `${bs.map((b) => b.card.name).join(" + ")} blocks ${a.card.name}`);
     if (blocked.length) this.say(`  ${q.name}: ${blocked.join("; ")}`);
+    this.combatTricks(attackers2, blocks, q);
     if (this.table.fogged || q.tryFog(this, attackers2, blocks)) {
       this.say(`  No combat damage (fog)`);
       this.combatTarget = undefined;
@@ -3150,6 +3387,7 @@ export class Player {
     this.castThisTurn = [];
     this.creatureEntersCount.clear();
     this.bonusLands = 0;
+    for (const q of this.table.players) for (const x of q.bf) if (x.goadedBy === this) x.goadedBy = undefined;
     for (const p of this.bf) {
       if (p.exerted) { p.exerted = false; p.sick = false; this.say(`${p.card.name} stays tapped (exerted)`); continue; }
       p.tapped = false;
@@ -3248,7 +3486,7 @@ export class Player {
     }
   }
   /** Damage wears off at the end of each turn. */
-  cleanup() { for (const p of this.bf) { p.damage = 0; p.deathtouched = false; p.tempPower = 0; p.tempToughness = 0; p.usedLoyalty = false; p.unblockable = false; p.attackedThisTurn = undefined; p.usedImpulse = false; } }
+  cleanup() { for (const p of this.bf) { p.damage = 0; p.deathtouched = false; p.tempPower = 0; p.tempToughness = 0; p.usedLoyalty = false; p.unblockable = false; p.attackedThisTurn = undefined; p.usedImpulse = false; p.tempKw = undefined; if (p.anim?.eot) p.anim = undefined; } }
 
   result(turns: TurnLog[]): GameResult {
     const out: GameResult = {

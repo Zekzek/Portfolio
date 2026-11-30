@@ -239,8 +239,11 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
     const att = p.NumAtt ?? "", def = p.NumDef ?? "";
     if (p.IsCurse && /^-\d+$/.test(def) && p.ValidTgts) { out.effects.push({ k: "removal", how: "damage", n: -Number(def), target: targetSpec(p.ValidTgts) }); return out; }
     if (att === "Double" && /YouCtrl/.test(p.ValidTgts ?? "")) { out.effects.push({ k: "pump", n: "double", who: "best" }); return out; }
-    if (/^\+\d+$/.test(att) && (p.Defined === "Self" || !p.Defined && !p.ValidTgts)) { out.effects.push({ k: "pump", n: Number(att), who: "self", ...(/^\+\d+$/.test(def) ? { toughness: Number(def) } : {}) }); return out; }
+    if (/^\+\d+$/.test(att) && !p.KW && (p.Defined === "Self" || !p.Defined && !p.ValidTgts)) { out.effects.push({ k: "pump", n: Number(att), who: "self", ...(/^\+\d+$/.test(def) ? { toughness: Number(def) } : {}) }); return out; }
+    out.effects.push({ k: "forge", api: "Pump", p, svars: face.svars });
+    return out;
   }
+  if (api === "Animate" || api === "Attach" || api === "Fight" || api === "TapAll") { out.effects.push({ k: "forge", api: api!, p, svars: face.svars }); return out; }
   if (api === "Untap" && /^Land\.YouCtrl/.test(p.ValidTgts ?? "")) { out.effects.push({ k: "mana", n: 1 }); return out; }
   if (api === "Repeat" && p.RepeatSubAbility && face.svars[p.RepeatSubAbility] && !seen.has(p.RepeatSubAbility)) {
     seen.add(p.RepeatSubAbility);
@@ -353,6 +356,8 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
         }
         break;
       }
+      if (origin === "Graveyard" && dest === "Battlefield" && (p.ValidTgts || /Targeted/.test(p.Defined ?? ""))) { out.effects.push({ k: "forge", api: "Reanimate", p, svars: face.svars }); break; }
+      if (origin === "Battlefield" && dest === "Hand" && /YouCtrl/.test(p.ValidTgts ?? "")) { out.effects.push({ k: "forge", api: "BounceOwn", p, svars: face.svars }); break; }
       out.ignored.push(desc);
       break;
     }
@@ -489,6 +494,7 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
       }
       if (targetsOthers || api === "GainControl") {
         out.hold = "needs an opponent's permanent to target";
+        if (api === "Goad" || api === "Tap") out.effects.push({ k: "forge", api, p, svars: face.svars });
         if (api === "Destroy" && targetsOthers) {
           const sub = peek(p, face);
           const t = sub.$api === "Token" && /Targeted/.test(sub.TokenOwner ?? "") ? token(sub.TokenScript ?? "", 1, false) : null;
@@ -497,6 +503,7 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
         break;
       }
       if (api === "Tap" && p.ETB) break;
+      if (api === "Goad" || api === "Tap") { out.effects.push({ k: "forge", api, p, svars: face.svars }); break; }
       out.ignored.push(desc);
       break;
     case "DealDamage":
@@ -746,6 +753,39 @@ function compileTrigger(t: Params, face: Face): GenTrigger | null {
   }
 }
 
+/** Trigger modes the engine's event bus matches, and static modes and Continuous parameters it applies. */
+const RUN_TRIGGERS = new Set(["ChangesZone", "ChangesZoneAll", "Phase", "Attacks", "AttackersDeclared", "AttackersDeclaredOneTarget",
+  "DamageDone", "DamageDoneOnce", "DamageDealtOnce", "SpellCast", "SpellCastOrCopy", "Sacrificed", "LifeGained", "Drawn"]);
+const RUN_STATICS = new Set(["Continuous", "CantAttack", "CantBlock", "CantBlockBy", "ReduceCost", "RaiseCost"]);
+// Keywords the engine's rules check (combat, damage, targeting); others granted (provoke, protection) do nothing yet.
+const RUN_KEYWORDS = new Set(["Deathtouch", "Double Strike", "First Strike", "Flying", "Haste", "Hexproof", "Indestructible", "Lifelink",
+  "Menace", "Reach", "Shroud", "Trample", "Vigilance", "Changeling"]);
+const RUN_CONTINUOUS = new Set(["AddPower", "AddToughness", "AddKeyword", "AddTrigger", "AddStaticAbility", "AddAbility", "Goad"]);
+
+/** What of a card's triggers and statics the interpreter can't run. `oldGaps`: statics the slot readers left out
+ *  (some, like extra land drops or Panharmonicon, are rules of their own that the slot reader handles). */
+function interpreterGaps(face: Face, oldGaps: Set<string>): string[] {
+  const out: string[] = [];
+  for (const t of face.triggers) {
+    const c = compileTrigger(t, face);
+    if (!c) continue; // a rule the engine has its own handling for
+    const r = chain(params(face.svars[t.Execute ?? ""] ?? ""), face);
+    if (!RUN_TRIGGERS.has(t.Mode ?? "") || r.ignored.length || !c.effects.length) out.push(c.label);
+  }
+  for (const st of face.statics) {
+    const desc = (st.Description ?? st.Mode ?? "").replace(/CARDNAME|NICKNAME/g, "~");
+    if (!oldGaps.has(desc)) continue;
+    const g = compileStatic(st, face);
+    if (!g || !RUN_STATICS.has(g.mode.split(",")[0])) { out.push(desc); continue; }
+    if (g.mode === "Continuous") {
+      const keys = Object.keys(st).filter((k) => /^(Add|Set|Remove|Gain|Lose)/.test(k) && k !== "AddHiddenKeyword");
+      const kws = (st.AddKeyword ?? "").split(" & ").filter(Boolean);
+      if (keys.some((k) => !RUN_CONTINUOUS.has(k)) || (st.AddAbility && !g.grantMana && !g.grantRegen) || kws.some((k) => !RUN_KEYWORDS.has(k))) out.push(desc);
+    }
+  }
+  return out;
+}
+
 /** A card's static abilities on the battlefield, as written. Left to the engine's own rules: the ones about players
  *  or other zones (extra land drops, playing from the graveyard or library, hand size, cascade on the stack) and
  *  Tavern Brawler's commanders. */
@@ -986,6 +1026,17 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       const r = chain(a, face);
       if (a.$api === "Regenerate" && !a.ValidTgts) { (m.regen ??= []).push({ cost: c.mana }); continue; }
       if (c.other) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
+      if ((a.$api === "Pump" || a.$api === "Animate") && !c.discard && !c.life) {
+        const fx = chain(a, face).effects;
+        if (fx.some((e) => e.k === "forge" || e.k === "pump")) {
+          m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME|NICKNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, effects: fx, use: a.$api === "Animate" ? "main" : "combat" });
+          continue;
+        }
+      }
+      if (!c.discard && !c.life && !/tapXType/.test(a.Cost ?? "") && r.effects.some((e) => e.k === "forge" && ["Fight", "Goad", "Reanimate", "Tap", "TapAll"].includes(e.api))) {
+        m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME|NICKNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, effects: r.effects, use: "interact" });
+        continue;
+      }
       const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare" || e.k === "impulse" || (e.k === "token" && !c.sacSelf && !c.tap));
       // A cost of tapping other creatures (Harmonized Trio) isn't simulated: leave those abilities out.
       if (/tapXType/.test(a.Cost ?? "")) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
@@ -994,6 +1045,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     }
   }
   m.mana = mergeMana(mana);
+  const gapsBefore = m.ignored.length; // what the slot readers below leave out is recomputed from the interpreter's view
 
   for (const t of face.triggers) {
     if (t.Mode === "ChangesZone" && t.ValidCard === "Card.Self" && t.Origin === "Battlefield" && t.Destination === "Graveyard") {
@@ -1242,6 +1294,7 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     m.ignored.push(desc);
   }
 
+  const gapsStatics = m.ignored.length;
   for (const r of face.replacements) {
     const desc = (r.Description ?? r.Event ?? "").replace(/CARDNAME|NICKNAME/g, "~");
     if (r.Event === "Moved" && /^Land\.YouCtrl/.test(r.ValidCard ?? "") && /Untap/.test(face.svars[r.ReplaceWith ?? ""] ?? "")) { m.landsUntapped = true; continue; }
@@ -1268,6 +1321,8 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
   if (!m.hold && base.hold && !theft) m.hold = base.hold;
   if (theft && m.hold === "needs an opponent's permanent to target") m.hold = null;
   if (!m.hold && m.types.includes("Instant") && !m.spell.length) m.hold = "reactive instant";
+  // Triggers and statics are run by the interpreter: list what it can't run, not what the slot readers didn't read.
+  m.ignored = [...m.ignored.slice(0, gapsBefore), ...interpreterGaps(face, new Set(m.ignored.slice(gapsBefore, gapsStatics))), ...m.ignored.slice(gapsStatics)];
   if (m.hold) m.ignored = [];
   if (face.abilities.some((a) => a.$api === "ManaReflected")) m.notes!.push("its mana is any colour (it really depends on what lands are around)");
   return finishForge(m);

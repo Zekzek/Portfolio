@@ -741,4 +741,88 @@ describe("goldfish at a table", () => {
     expect(me.command.map((c) => c.name)).toEqual(["Glissa Sunslayer"]);
     expect(opp.graveyard.map((c) => c.name)).toEqual(["Craw Wurm"]);
   });
+  describe("effects run as written", () => {
+    const add: Record<string, [Card, string]> = {
+      "Giant Growth": [card("Giant Growth", "Instant", "", { mana_cost: "{G}", cmc: 1, colors: ["G"] }),
+        "Name:Giant Growth\nManaCost:G\nTypes:Instant\nA:SP$ Pump | ValidTgts$ Creature | NumAtt$ +3 | NumDef$ +3 | SpellDescription$ Target creature gets +3/+3 until end of turn."],
+      "Brute Force Kw": [card("Brute Force Kw", "Instant", "", { mana_cost: "{R}", cmc: 1, colors: ["R"] }),
+        "Name:Brute Force Kw\nManaCost:R\nTypes:Instant\nA:SP$ Pump | ValidTgts$ Creature | NumAtt$ +1 | KW$ Deathtouch & Trample | SpellDescription$ Pump."],
+      "Gruul Fighter": [card("Gruul Fighter", "Creature — Ogre", "", { mana_cost: "{2}{R}", cmc: 3, power: "4", toughness: "4", colors: ["R"] }),
+        "Name:Gruul Fighter\nManaCost:2 R\nTypes:Creature Ogre\nPT:4/4\nA:AB$ Fight | Cost$ 2 R T | Defined$ Self | ValidTgts$ Creature.Other | SpellDescription$ CARDNAME fights another target creature."],
+      "Firdoch Core": [card("Firdoch Core", "Kindred Artifact — Shapeshifter", "", { mana_cost: "{3}", cmc: 3 }),
+        "Name:Firdoch Core\nManaCost:3\nTypes:Kindred Artifact Shapeshifter\nK:Changeling\nA:AB$ Mana | Cost$ T | Produced$ Any\nA:AB$ Animate | Cost$ 4 | Defined$ Self | Power$ 4 | Toughness$ 4 | Types$ Creature | SpellDescription$ CARDNAME becomes a 4/4 artifact creature until end of turn."],
+      "Zombify": [card("Zombify", "Sorcery", "", { mana_cost: "{3}{B}", cmc: 4, colors: ["B"] }),
+        "Name:Zombify\nManaCost:3 B\nTypes:Sorcery\nA:SP$ ChangeZone | Origin$ Graveyard | Destination$ Battlefield | GainControl$ True | ValidTgts$ Creature | TgtZone$ Graveyard | SpellDescription$ Put target creature card from a graveyard onto the battlefield under your control."],
+      "Taunt Spell": [card("Taunt Spell", "Sorcery", "", { mana_cost: "{R}", cmc: 1, colors: ["R"] }),
+        "Name:Taunt Spell\nManaCost:R\nTypes:Sorcery\nA:SP$ Goad | ValidTgts$ Creature | SpellDescription$ Goad target creature."],
+      "Deathtouch Lord": [card("Deathtouch Lord", "Creature — Insect", "", { mana_cost: "{1}{B}", cmc: 2, power: "1", toughness: "1", colors: ["B"] }),
+        "Name:Deathtouch Lord\nManaCost:1 B\nTypes:Creature Insect\nPT:1/1\nA:AB$ Pump | Cost$ B | ValidTgts$ Creature.YouCtrl | KW$ Deathtouch | SpellDescription$ Target creature you control gains deathtouch until end of turn."],
+    };
+    for (const [n, [c, s]] of Object.entries(add)) { cards[n] = c; scripts[n] = s; }
+
+    it("Pump: +3/+3 to our creature; keywords until end of turn", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0); mk(t, "Opp", 1);
+      const bear = put(me, "Grizzly Bears", 3001);
+      raw(me).resolve(gc("Giant Growth", 3002).m.spell, "Giant Growth");
+      expect([raw(me).powerOf(bear), raw(me).toughnessOf(bear)]).toEqual([5, 5]);
+      raw(me).resolve(gc("Brute Force Kw", 3003).m.spell, "Brute Force Kw");
+      expect(raw(me).kw(bear, "Deathtouch")).toBe(true);
+      raw(me).cleanup?.();
+    });
+
+    it("Fight: our creature fights the opposing creature it kills", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+      const ogre = put(me, "Gruul Fighter", 3101);
+      put(opp, "Craw Wurm", 3102);
+      const bear = put(opp, "Grizzly Bears", 3103);
+      raw(me).resolve(ogre.card.m.activated.find((a: { effects: { k: string }[] }) => a.effects.some((e) => e.k === "forge")).effects, "Gruul Fighter", 0, ogre);
+      expect(opp.bf.includes(bear)).toBe(false); // the Wurm would survive it
+      expect(me.bf.includes(ogre)).toBe(true);
+    });
+
+    it("Animate: Firdoch Core becomes a 4/4 creature", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0); mk(t, "Opp", 1);
+      const core = put(me, "Firdoch Core", 3201);
+      const a = core.card.m.activated.find((x: { use?: string }) => x.use === "main");
+      expect(a).toBeTruthy();
+      raw(me).resolve(a.effects, "Firdoch Core", 0, core);
+      expect(raw(me).isCreature(core)).toBe(true);
+      expect(raw(me).powerOf(core)).toBe(4);
+    });
+
+    it("Reanimate: the best creature from any graveyard, under our control", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+      opp.graveyard.push(gc("Craw Wurm", 3301));
+      me.graveyard.push(gc("Grizzly Bears", 3302));
+      raw(me).resolve(gc("Zombify", 3303).m.spell, "Zombify");
+      expect(me.bf.some((p) => p.card.name === "Craw Wurm")).toBe(true);
+      expect(opp.graveyard.length).toBe(0);
+    });
+
+    it("Goad: the biggest opposing creature until our next turn", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+      const wurm = put(opp, "Craw Wurm", 3401);
+      raw(me).resolve(gc("Taunt Spell", 3402).m.spell, "Taunt Spell");
+      expect(raw(opp).goaders(wurm)).toEqual([me]);
+    });
+
+    it("a combat trick: deathtouch on a blocked attacker kills its blocker", () => {
+      const t = new Table(false);
+      const me = mk(t, "Me", 0), opp = mk(t, "Opp", 1);
+      const lord = put(me, "Deathtouch Lord", 3501);
+      const bear = put(me, "Grizzly Bears", 3502);
+      put(me, "Swamp" in cards ? "Swamp" : "Forest", 3503);
+      cards.Swamp ??= card("Swamp", "Basic Land — Swamp", "({T}: Add {B}.)", { produced_mana: ["B"], cmc: 0 });
+      put(me, "Swamp", 3504);
+      const wurm = put(opp, "Craw Wurm", 3505);
+      expect(lord.card.m.activated.some((a: { use?: string }) => a.use === "combat")).toBe(true);
+      raw(me).combatTricks([bear], new Map([[bear, [wurm]]]), opp);
+      expect(raw(me).kw(bear, "Deathtouch")).toBe(true);
+    });
+  });
 });
