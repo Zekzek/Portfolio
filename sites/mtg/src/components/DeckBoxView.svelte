@@ -149,7 +149,7 @@
         part("spine_mana", 0xf4f4f4),
       ]);
       // robot (robot.scad, Codie's): the spine is part of the base, one servo-driven hinge, an electronics bay in the
-      // front cover (bay_lid) and a round display for an eye (eye_bezel)
+      // front cover (bay_lid) and a display for an eye
       const robot = !!g.robot;
       if (!tray || (!spine && !robot) || !cover) throw new Error("missing parts (built before the print-step names? rebuild the box)");
       if (!g.boxes) throw new Error("this box was built for the older tray design; rebuild it");
@@ -189,11 +189,10 @@
       back.local.add(front.pivot);
       for (const m of [label, manaInlay]) if (m) (robot ? book : back.local).add(m);
       if (robot) {
-        // bay_lid prints bay side down (mirrored in z from where it goes); eye_bezel prints at the origin
-        const [lid, bezel] = await Promise.all([part("bay_lid", 0x202020), part("eye_bezel", 0xc9a227)]);
+        // bay_lid prints bay side down (mirrored in z from where it goes)
+        const lid = await part("bay_lid", 0x202020);
         if (lid) { lid.scale.z = -1; lid.position.z = g.lid_z ?? 0; front.local.add(lid); }
         const ex = g.eye_x ?? g.window_x, ey = g.eye_y ?? g.window_y;  // the eye's middle (older builds: the cover's)
-        if (bezel) { bezel.position.set(ex, ey, g.eye_z ?? g.thick); front.local.add(bezel); }
         // the display behind the window, drawn as an eye looking out
         const eye = new THREE.Group();
         eye.position.set(ex, ey, (g.screen_z ?? g.thick) - 0.5);
