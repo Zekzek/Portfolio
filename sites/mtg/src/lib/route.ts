@@ -8,6 +8,7 @@
 //   #/compare/<id>,<id>/card/<name>     ...with a card open
 //   #/search/<query>                    search every deck
 //   #/search/<query>/card/<name>        ...with a card open
+//   #/catalog                           every deck's simulated results, added up
 //   #/boxshot/<id>/<front|back|spine>   one side of a deck's box, alone (DeckBox/shots.py photographs it)
 export type Route =
   | { view: "decks" }
@@ -16,6 +17,7 @@ export type Route =
   | { view: "goldfish"; deck: string }
   | { view: "compare"; decks: string[]; card?: string }
   | { view: "search"; q: string; card?: string }
+  | { view: "catalog" }
   | { view: "boxshot"; deck: string; side: BoxSide };
 
 export type BoxSide = "front" | "back" | "spine";
@@ -35,6 +37,7 @@ export function parseRoute(hash: string): Route {
   if (parts[0] === "boxshot" && parts[1] && ["front", "back", "spine"].includes(parts[2])) {
     return { view: "boxshot", deck: parts[1], side: parts[2] as BoxSide };
   }
+  if (parts[0] === "catalog") return { view: "catalog" };
   if (parts[0] === "search") {
     const q = parts[1] ?? "";
     return card ? { view: "search", q, card } : { view: "search", q };
@@ -44,6 +47,7 @@ export function parseRoute(hash: string): Route {
 
 export function href(route: Route): string {
   if (route.view === "decks") return "#/";
+  if (route.view === "catalog") return "#/catalog";
   if (route.view === "boxshot") return `#/boxshot/${encodeURIComponent(route.deck)}/${route.side}`;
   if (route.view === "history") return `#/deck/${encodeURIComponent(route.deck)}/history`;
   if (route.view === "goldfish") return `#/deck/${encodeURIComponent(route.deck)}/goldfish`;

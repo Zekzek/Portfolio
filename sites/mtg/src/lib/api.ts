@@ -6,6 +6,7 @@
 import { LOCAL_SERVER, authHeaders, conn } from "./connection.svelte";
 import type { ArtPosition, Focus } from "./artpos";
 import { getJson as bucketJson, signAll } from "./hosted";
+import type { CatalogData } from "./catalog";
 import type { EngineSpec } from "./goldfish/checks";
 import type { OpponentSpec } from "./goldfish/engine";
 
@@ -48,6 +49,8 @@ export const loadProxies = async () =>
 export const loadVersions = () => getJson<Record<string, number>>("/data/versions.json");
 /** Forge rules scripts for the decks' cards and each deck's engine checks, for the goldfish view. */
 export const loadGoldfish = () => getJson<GoldfishData>("/data/goldfish.json");
+/** Recorded simulator results (MTG/Goldfish/stats.json), for the card catalog. */
+export const loadCatalog = () => getJson<CatalogData>("/data/catalog.json");
 export const loadHistory = (deck: string) => getJson<HistoryEntry[]>(`/data/history/${encodeURIComponent(deck)}.json`);
 /** When the snapshot was uploaded (snapshot mode only). */
 export const loadSnapshotMeta = () => bucketJson<{ exportedAt: string }>("data/meta.json");

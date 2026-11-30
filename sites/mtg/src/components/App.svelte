@@ -11,6 +11,7 @@
   import SearchView from "./SearchView.svelte";
   import DeckView from "./DeckView.svelte";
   import HistoryView from "./HistoryView.svelte";
+  import CardCatalog from "./CardCatalog.svelte";
   import GoldfishView from "./GoldfishView.svelte";
   import SignIn from "./SignIn.svelte";
 
@@ -148,6 +149,8 @@
   <GoldfishView {deck} {cards} />
 {:else if route.view === "compare"}
   <CompareView ids={route.decks} {decks} {cards} {art} {proxies} openCard={route.card} onArtChanged={reloadArt} />
+{:else if route.view === "catalog"}
+  <CardCatalog {decks} />
 {:else if route.view === "search"}
   <SearchView q={route.q} {decks} {cards} {art} {proxies} openCard={route.card} onArtChanged={reloadArt} />
 {:else}

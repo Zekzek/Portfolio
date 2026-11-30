@@ -63,6 +63,7 @@
         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"></circle><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path></svg>
         Search all decks
       </a>
+      <a class="catalog-link" href={href({ view: "catalog" })}>Card catalog</a>
       <div class="views" role="group" aria-label="Show decks as">
         <button class:on={view === "shelf"} aria-pressed={view === "shelf"} onclick={() => setView("shelf")}>Shelf</button>
         <button class:on={view === "tiles"} aria-pressed={view === "tiles"} onclick={() => setView("tiles")}>Tiles</button>
@@ -145,6 +146,11 @@
     min-width: 14rem; padding: 0.45rem 0.8rem; border: 1px solid var(--line); border-radius: var(--radius-m);
     background: var(--surface); color: var(--faint); text-decoration: none; font-size: var(--step--1);
   }
+  .catalog-link {
+    padding: 0.45rem 0.8rem; border: 1px solid var(--line); border-radius: var(--radius-m);
+    background: var(--surface); color: var(--fg); text-decoration: none; font-size: var(--step--1);
+  }
+  .catalog-link:hover { border-color: var(--accent); }
   .search-link:hover { border-color: var(--accent); color: var(--fg); }
   .signout { font: inherit; font-size: var(--step--1); padding: 0.45rem 0.7rem; border: 1px solid var(--line); border-radius: var(--radius-m); background: transparent; color: var(--muted); cursor: pointer; }
   .signout:hover { color: var(--fg); border-color: var(--faint); }
