@@ -221,13 +221,14 @@ $("#bright").addEventListener("input", (e) => {
 
 // ---- The look pad: finger position -> "look x y", -1..1 each, +y up ----
 const pad = $("#pad"), iris = $("#iris");
-const MAX_X = 296 / 2 - 66 * 0.9, MAX_Y = 18;   // how far the firmware moves the iris
+const MAX_X = 296 / 2 - 66 * 0.9, MAX_Y = 38, SIDE_Y = 18;   // how far the firmware moves the iris (src/shape.h)
 let dragging = false, lastSent = 0;
 function lookAt(ev) {
   const r = pad.getBoundingClientRect();
   const x = Math.max(-1, Math.min(1, ((ev.clientX - r.left) / r.width) * 2 - 1));
   const y = Math.max(-1, Math.min(1, 1 - ((ev.clientY - r.top) / r.height) * 2));
-  iris.setAttribute("transform", `translate(${x * MAX_X} ${-y * MAX_Y})`);
+  const maxY = SIDE_Y + (MAX_Y - SIDE_Y) * (1 - x * x);   // less up and down at the sides
+  iris.setAttribute("transform", `translate(${x * MAX_X} ${-y * maxY})`);
   const now = performance.now();
   if (now - lastSent > 40) { sendLook(`look ${x.toFixed(2)} ${y.toFixed(2)}`); lastSent = now; }
 }
