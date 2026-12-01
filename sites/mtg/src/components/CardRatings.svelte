@@ -51,7 +51,7 @@
       <tbody>
         {#each rows as r (r.name)}
           <tr>
-            <td>{r.name}</td>
+            <td>{r.name}{#if run?.minor?.[r.name]}<span class="part">without {run.minor[r.name]!.join(", ")}</span>{/if}</td>
             <td>
               <div class="plot" title="{r.name}: {pts(r.change)} {margin(r.margin)} points. Of {r.tally.n} shuffles, it won {r.tally.up} the blank lost and lost {r.tally.down} the blank won." aria-hidden="true">
                 <span class="zero"></span>
@@ -81,7 +81,7 @@
     {:else}
       <p class="note">
         How drawing a card changes the deck's win rate, in points, compared with drawing a blank that's never cast. Each shuffle is played with the card, then with the blank, at the same point in the next 8 draws.
-        The thin line is the likely range (95%). <b>Helps</b> and <b>hurts</b> stand out even after allowing for testing {clear.length + unclear.length} cards at once. Scores depend on how well the simulator plays a card: if one hurts, it may be playing it badly, so check before cutting it. Lands and commanders aren't rated.
+        The thin line is the likely range (95%). <b>Helps</b> and <b>hurts</b> stand out even after allowing for testing {clear.length + unclear.length} cards at once. Scores depend on how well the simulator plays a card: if one hurts, it may be playing it badly, so check before cutting it. <b>Without</b> lists keywords it doesn't play. Lands and commanders aren't rated.
       </p>
       <p class="small dim">Version {run.version}, {date(run.at)}, up to {run.games.toLocaleString()} shuffles a card.</p>
       {#if run.list !== list}<p class="warn small">The card list has changed since, so these may not apply any more.</p>{/if}
@@ -137,6 +137,7 @@
   table { border-collapse: collapse; font-size: var(--step--1); min-width: 100%; }
   th, td { text-align: left; padding: 0.35rem 1rem 0.35rem 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; }
+  .part { display: block; color: var(--muted); font-size: var(--step--2); }
   .num { font-variant-numeric: tabular-nums; }
   td.helps { color: var(--good); }
   td.hurts { color: var(--warn); }

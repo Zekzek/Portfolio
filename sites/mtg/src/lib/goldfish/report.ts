@@ -73,7 +73,9 @@ export function unaffordableCards(games: GameResult[]): { name: string; cost: st
 export function stuckCards(games: GameResult[]): { label: string; n: number }[] {
   const stuck = new Map<string, number>();
   for (const g of games) for (const h of g.finalHand) {
-    const k = `${h.name} (${h.why.startsWith("{") ? `couldn't afford ${h.why}` : h.why})`;
+    // An Aura or Bloodthirsty Blade waiting for something to go on has no reason of its own.
+    const why = (h.why as string | null) ?? "nothing to put it on";
+    const k = `${h.name} (${why.startsWith("{") ? `couldn't afford ${why}` : why})`;
     stuck.set(k, (stuck.get(k) ?? 0) + 1);
   }
   return [...stuck.entries()].sort((a, b) => b[1] - a[1]).filter(([, n]) => n >= games.length * 0.05 || games.length <= 20).map(([label, n]) => ({ label, n }));

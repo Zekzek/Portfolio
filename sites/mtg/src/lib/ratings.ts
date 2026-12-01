@@ -8,6 +8,7 @@ export interface RatingRun extends Recorded {
   swap?: { out: string; in: string };
   cards: Record<string, Tally>; // draw: every card tested; swap: the new card
   gaps: string[]; // tested cards with text the simulator leaves out
+  minor?: Record<string, string[]>; // keywords it leaves out: those cards are still rated
 }
 export interface RatingsData { runs: RatingRun[] }
 
@@ -63,7 +64,7 @@ export function rate(run: Pick<RatingRun, "cards" | "gaps">): Rating[] {
     .sort((a, b) => Number(a.verdict === "gaps" || a.verdict === "uncast") - Number(b.verdict === "gaps" || b.verdict === "uncast") || b.change - a.change);
 }
 
-const add = (a: RatingRun, b: RatingRun): Pick<RatingRun, "cards" | "gaps"> => ({ cards: addTallies(a.cards, b.cards), gaps: a.gaps });
+const add = (a: RatingRun, b: RatingRun): Pick<RatingRun, "cards" | "gaps" | "minor"> => ({ cards: addTallies(a.cards, b.cards), gaps: a.gaps, minor: a.minor });
 /** A deck's draw results, newest first (the first is the current one). */
 export const drawResults = (runs: RatingRun[], deck: string) => results(runs.filter((r) => r.kind === "draw" && r.deck === deck), add);
 /** A deck's swap tests, newest first. Each is for one pair of cards and one version of everything else. */

@@ -69,6 +69,8 @@ if (!isMainThread) {
   const reading = new Player(swap ? swapped(deck, swap.out, swap.in) : deck, cards, 1, scripts, { table: reader });
   const gaps = reading.library.filter((c) => c.m.ignored.length && (swap ? c.name === swap.in : names.includes(c.name))).map((c) => c.name);
 
+  const tested = reading.library.filter((c) => (swap ? c.name === swap.in : names.includes(c.name)));
+  const minor = Object.fromEntries(tested.filter((c) => c.m.minor).map((c) => [c.name, c.m.minor!]));
   const workers = Math.min(shuffles, Number(args.get("workers")) || Math.max(1, cpus().length - 4));
   console.log(`${deck.name} v${deck.version}: ${swap ? `${swap.out} => ${swap.in}` : `${names.length} cards`}, shuffles ${from}-${from + shuffles - 1}, ${workers} workers`);
   const t0 = Date.now();
@@ -99,7 +101,7 @@ if (!isMainThread) {
   }
 
   if (save) {
-    const run: RatingRun = { ...key, version: deck.version, list: listKey(deck), rules, from, games: shuffles, at: new Date().toISOString(), ...(swap ? { swap } : {}), cards: tallies, gaps };
+    const run: RatingRun = { ...key, version: deck.version, list: listKey(deck), rules, from, games: shuffles, at: new Date().toISOString(), ...(swap ? { swap } : {}), cards: tallies, gaps, minor };
     const r = addRun(loadRuns<RatingRun>(path), run);
     if (r.added) saveRuns(path, r.runs);
     console.log(r.added ? `saved to ${path}` : "not saved: more shuffles with these seeds already are (use --more for new ones)");
