@@ -749,22 +749,32 @@ function wireUI() {
   };
   $('fullBtn').onclick = openFull;
   $('shareBtn').onclick = shareImage;
+  $('saveBtn').onclick = saveImage;
   $('full').onclick = closeFull;
 }
 
 // ---------- share (hand the picture to another app, e.g. an NFC tag's) ----------
 
-async function shareImage() {
-  const s = slot(); if (!s.card) return;
+async function imageFile() {
+  const s = slot(); if (!s.card) return null;
   const cv = canvases[state.active], name = faceOf(s).name;
   const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
-  const file = new File([blob], `${name.replace(/[^\w]+/g, '-').toLowerCase()}-${cv.width}x${cv.height}.png`, { type: 'image/png' });
+  return new File([blob], `${name.replace(/[^\w]+/g, '-').toLowerCase()}-${cv.width}x${cv.height}.png`, { type: 'image/png' });
+}
+
+async function shareImage() {
+  const file = await imageFile(); if (!file) return;
   if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: name }); }
+    try { await navigator.share({ files: [file], title: faceOf(slot()).name }); }
     catch (e) { if (e.name !== 'AbortError') status('Share: ' + e.message, true); }
     return;
   }
-  // No share sheet (e.g. desktop): save the file instead.
+  saveFile(file);   // no share sheet (e.g. desktop)
+}
+
+async function saveImage() { const file = await imageFile(); if (file) saveFile(file); }
+
+function saveFile(file) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(file); a.download = file.name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
