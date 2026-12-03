@@ -36,7 +36,7 @@ const ODD_FRAME_EFFECTS = ['showcase', 'extendedart', 'fullart', 'inverted', 'et
 
 const blankOv = () => ({ name: '', p: '', t: '', colors: null, subs: '', subsMode: 'replace',
   types: '', typesMode: 'replace', addText: '', notLegendary: false, token: false });
-const blankSlot = () => ({ card: null, face: 0, ov: blankOv(), view: 'image', target: 'lcd' });
+const blankSlot = () => ({ card: null, face: 0, ov: blankOv(), view: 'text', target: 'nfc' });
 
 let state = { active: 0, slots: Array.from({ length: SLOT_COUNT }, blankSlot) };
 try {
@@ -213,7 +213,7 @@ function colorDots(ctx, colors, x, cy, r) {
   const list = colors.length ? COLOR_ORDER.filter((c) => colors.includes(c)) : ['C'];
   if (plainMana) {   // black & white: the colour letters as text ("B", "UR")
     const f = ctx.font, b = ctx.textBaseline;
-    ctx.font = `800 ${Math.round(r * 2.4)}px system-ui, sans-serif`; ctx.textBaseline = 'middle'; ctx.fillStyle = '#111';
+    ctx.font = `800 ${Math.round(r * 2.4)}px system-ui, sans-serif`; ctx.textBaseline = 'middle'; ctx.fillStyle = darkText ? '#fff' : '#111';
     const t = list.join('');
     ctx.fillText(t, x, cy);
     const w = ctx.measureText(t).width;
@@ -289,8 +289,8 @@ function tokenBadge(ctx, W, H) {
   ctx.font = `800 ${fs}px system-ui, sans-serif`;
   const w = ctx.measureText('TOKEN').width + fs;
   roundRect(ctx, x, y, w, fs * 1.5, fs * 0.4);
-  ctx.fillStyle = ACCENT; ctx.fill();
-  ctx.fillStyle = '#fff'; ctx.textBaseline = 'middle'; ctx.fillText('TOKEN', x + fs / 2, y + fs * 0.78);
+  ctx.fillStyle = darkText ? '#fff' : ACCENT; ctx.fill();
+  ctx.fillStyle = darkText ? '#000' : '#fff'; ctx.textBaseline = 'middle'; ctx.fillText('TOKEN', x + fs / 2, y + fs * 0.78);
 }
 
 // Pictures go on `base` (dithered for e-paper); text and patches go on `ctx`, the overlay
@@ -371,9 +371,10 @@ function layoutParas(ctx, paras, fs, maxW) {
 function drawSym(ctx, sym, x, cy, fs) {
   if (plainMana) {   // a letter in a thin box: crisp on a 1-bit panel
     const w = plainSymW(ctx, sym, fs), h = fs * 0.95, save = ctx.font;
+    const symInk = darkText ? '#fff' : '#111';
     roundRect(ctx, x + fs * 0.05, cy - h / 2, w - fs * 0.1, h, fs * 0.18);
-    ctx.lineWidth = Math.max(1, fs * 0.08); ctx.strokeStyle = '#111'; ctx.stroke();
-    ctx.font = SYM_FONT(fs); ctx.fillStyle = '#111'; ctx.textAlign = 'center';
+    ctx.lineWidth = Math.max(1, fs * 0.08); ctx.strokeStyle = symInk; ctx.stroke();
+    ctx.font = SYM_FONT(fs); ctx.fillStyle = symInk; ctx.textAlign = 'center';
     ctx.fillText(symLabel(sym), x + w / 2, cy + fs * 0.03);
     ctx.font = save; ctx.textAlign = 'left';
     return w;
@@ -392,7 +393,14 @@ function drawSym(ctx, sym, x, cy, fs) {
 
 async function renderText(base, ctx, W, H, f, o, note) {
   const pad = W * 0.05;
-  base.fillStyle = paper; base.fillRect(0, 0, W, H);
+  // Dark theme for the 2-color tag: white ink on black reads better across the table.
+  const INK  = darkText ? '#fff'    : '#111';    // name
+  const INK2 = darkText ? '#f2f2f2' : '#222';    // type line
+  const INK3 = darkText ? '#fafafa' : '#141414'; // rules text
+  const DIM  = darkText ? '#bbbbbb' : '#888';    // note line
+  const RULE = darkText ? '#8a8a8a' : '#d6d0c2'; // separator
+  const ACC  = darkText ? '#ff9ec4' : ACCENT;    // changed items (stays light so it survives the b/w quantize)
+  base.fillStyle = darkText ? '#000' : paper; base.fillRect(0, 0, W, H);
   ctx.textBaseline = 'middle';
   let y = pad;
 
@@ -402,10 +410,10 @@ async function renderText(base, ctx, W, H, f, o, note) {
   let costW = costToks.length * nameFs * 0.95;
   if (plainMana && costToks.length) { ctx.font = `800 ${nameFs}px system-ui, sans-serif`; costW = ctx.measureText(costText(f.mana_cost)).width; }
   fitFont(ctx, o.name, W - pad * 2 - costW - pad * 0.5, nameFs, '700', 'system-ui, sans-serif');
-  ctx.fillStyle = o.changed.name ? ACCENT : '#111';
+  ctx.fillStyle = o.changed.name ? ACC : INK;
   ctx.fillText(o.name, pad, y + nameFs / 2);
   if (plainMana) {
-    ctx.font = `800 ${nameFs}px system-ui, sans-serif`; ctx.fillStyle = '#111'; ctx.textAlign = 'right';
+    ctx.font = `800 ${nameFs}px system-ui, sans-serif`; ctx.fillStyle = INK; ctx.textAlign = 'right';
     ctx.fillText(costText(f.mana_cost), W - pad, y + nameFs / 2); ctx.textAlign = 'left';
   } else {
     let cx = W - pad - costW;
@@ -425,7 +433,7 @@ async function renderText(base, ctx, W, H, f, o, note) {
     if (o.token) { ctx.save(); ctx.translate(pad - W * 0.09 + W * 0.02, y - H * 0.118 + H * 0.012); tokenBadge(ctx, W, H); ctx.restore(); }
     y += artH + H * 0.015;
   } else if (note) {
-    ctx.fillStyle = '#888'; ctx.font = `500 ${H * 0.03}px system-ui`; ctx.fillText(note, pad, y + H * 0.02); y += H * 0.05;
+    ctx.fillStyle = DIM; ctx.font = `500 ${H * 0.03}px system-ui`; ctx.fillText(note, pad, y + H * 0.02); y += H * 0.05;
   }
 
   // type line
@@ -433,18 +441,18 @@ async function renderText(base, ctx, W, H, f, o, note) {
   let tx = pad;
   if (o.changed.colors) tx = colorDots(ctx, o.colors, pad, y + tfs / 2, tfs * 0.32) + tfs * 0.25;
   fitFont(ctx, o.type_line, W - pad - tx, tfs, '700', 'system-ui, sans-serif');
-  ctx.fillStyle = o.changed.type ? ACCENT : '#222';
+  ctx.fillStyle = o.changed.type ? ACC : INK2;
   ctx.fillText(o.type_line, tx, y + tfs / 2);
   y += tfs * 1.3;
-  ctx.fillStyle = '#d6d0c2'; ctx.fillRect(pad, y, W - pad * 2, Math.max(1, H * 0.002));
+  ctx.fillStyle = RULE; ctx.fillRect(pad, y, W - pad * 2, Math.max(1, H * 0.002));
   y += H * 0.015;
 
   // rules text, biggest font that fits
   const hasPT = o.power != null && o.toughness != null;
   const ptH = hasPT ? H * 0.075 : 0;
   const bottom = H - pad - ptH - (hasPT ? H * 0.01 : 0);
-  const paras = tokenize(f.oracle_text || '').map((toks) => ({ toks, color: '#141414' }));
-  if (o.addText) for (const toks of tokenize(o.addText)) paras.push({ toks, color: ACCENT });
+  const paras = tokenize(f.oracle_text || '').map((toks) => ({ toks, color: INK3 }));
+  if (o.addText) for (const toks of tokenize(o.addText)) paras.push({ toks, color: ACC });
   let fs = Math.round(H * 0.06), lines;
   for (; fs > 8; fs -= 1) {
     lines = layoutParas(ctx, paras, fs, W - pad * 2);
@@ -471,10 +479,11 @@ async function renderText(base, ctx, W, H, f, o, note) {
     const txt = `${o.power}/${o.toughness}`;
     const w = W * 0.3, x = W - pad - w, yy = H - pad - ptH;
     roundRect(ctx, x, yy, w, ptH, ptH * 0.25);
-    ctx.fillStyle = o.changed.pt ? PATCH_BG : '#efeae0'; ctx.fill();
-    ctx.lineWidth = Math.max(2, W * 0.007); ctx.strokeStyle = o.changed.pt ? ACCENT : '#bdb5a5'; ctx.stroke();
+    ctx.fillStyle = darkText ? '#000' : (o.changed.pt ? PATCH_BG : '#efeae0'); ctx.fill();
+    ctx.lineWidth = Math.max(2, W * 0.007);
+    ctx.strokeStyle = darkText ? (o.changed.pt ? ACC : '#fff') : (o.changed.pt ? ACCENT : '#bdb5a5'); ctx.stroke();
     fitFont(ctx, txt, w * 0.85, Math.round(ptH * 0.7), '800', 'system-ui, sans-serif');
-    ctx.fillStyle = '#111'; ctx.textAlign = 'center'; ctx.fillText(txt, x + w / 2, yy + ptH / 2 + 1); ctx.textAlign = 'left';
+    ctx.fillStyle = darkText ? '#fff' : '#111'; ctx.textAlign = 'center'; ctx.fillText(txt, x + w / 2, yy + ptH / 2 + 1); ctx.textAlign = 'left';
   }
 }
 
@@ -529,6 +538,7 @@ const SPECTRA6 = [[25, 30, 33], [232, 232, 226], [239, 222, 68], [178, 19, 24], 
 const PALETTES = { spectra6: SPECTRA6, bw: [[0, 0, 0], [255, 255, 255]] };   // [1] is each panel's white
 let paper = '#fbfaf6';
 let plainMana = false;   // set per render from the display type
+let darkText = false;    // Large-text view: white on black (reads better on the 2-color tag)
 function dither(ctx, W, H, pal = SPECTRA6) {
   const img = ctx.getImageData(0, 0, W, H), d = img.data;
   const buf = new Float32Array(W * H * 3);
@@ -587,7 +597,7 @@ function renderSlot(i) {
 
 async function renderSlotNow(i) {
   const s = state.slots[i], cv = canvases[i];
-  const T = TARGETS[s.target] || TARGETS.lcd;
+  const T = TARGETS.nfc;   // only the NFC tag is used now
   const seq = ++renderSeq[i];
   const layer = (w = T.w, h = T.h) => {
     const c = document.createElement('canvas'); c.width = w; c.height = h;
@@ -597,6 +607,7 @@ async function renderSlotNow(i) {
   // Background in the panel's own white, so it doesn't dither into speckles.
   paper = T.pal ? `rgb(${PALETTES[T.pal][1].join(',')})` : T.grey ? '#fff' : '#fbfaf6';
   plainMana = !!T.plainMana;
+  darkText = T.pal === 'bw';   // the NFC tag reads best as white text on black
   if (s.card) {
     const f = faceOf(s), o = applyOv(f, s.ov);
     // The card image keeps its own shape (672:936), fitted inside the screen.
@@ -623,7 +634,7 @@ async function renderSlotNow(i) {
   cv.width = T.w; cv.height = T.h;
   cv.getContext('2d').drawImage(off, 0, 0);
   drawThumb(i);
-  if (i === state.active) { showPreview(); refreshFull(); }
+  if (i === state.active) showPreview();
 }
 
 // ---------- UI ----------
@@ -690,7 +701,6 @@ function syncUI() {
   setSeg('viewSeg', s.view, 'view');
   setSeg('subsMode', ov.subsMode, 'mode');
   setSeg('typesMode', ov.typesMode, 'mode');
-  $('target').value = s.target;
   $('faceBtn').hidden = !(s.card && faceOf(s).faces > 1);
   for (const id of ['p', 't', 'subs', 'types', 'addText', 'name']) if (document.activeElement !== $(id)) $(id).value = ov[id];
   $('notLegendary').checked = ov.notLegendary; $('token').checked = ov.token;
@@ -709,9 +719,6 @@ function syncUI() {
     $('ovSummary').textContent = bits.join(' · ');
     $('t').placeholder = f.toughness ?? 'T'; $('p').placeholder = f.power ?? 'P';
   } else $('ovSummary').textContent = '';
-  const ct = $('copyTo');
-  ct.innerHTML = '<option value="">Copy to…</option>' + state.slots.map((x, i) => i === state.active ? '' :
-    `<option value="${i}">Display ${i + 1}${x.card ? ' (' + faceOf(x).name + ')' : ''}</option>`).join('');
   showPreview();
 }
 
@@ -723,8 +730,6 @@ function changed(now = false) {
 }
 
 function wireUI() {
-  for (const [k, v] of Object.entries(TARGETS)) $('target').add(new Option(v.label, k));
-  $('target').onchange = (e) => { slot().target = e.target.value; changed(true); };
   $('viewSeg').onclick = (e) => { const v = e.target.dataset.view; if (v) { slot().view = v; changed(true); } };
   $('subsMode').onclick = (e) => { const m = e.target.dataset.mode; if (m) { slot().ov.subsMode = m; changed(); } };
   $('typesMode').onclick = (e) => { const m = e.target.dataset.mode; if (m) { slot().ov.typesMode = m; changed(); } };
@@ -741,67 +746,117 @@ function wireUI() {
   $('exceptBtn').onclick = applyExcept;
   $('except').onkeydown = (e) => { if (e.key === 'Enter') applyExcept(); };
   $('clearBtn').onclick = () => { state.slots[state.active] = blankSlot(); changed(true); };
-  $('copyTo').onchange = (e) => {
-    const to = e.target.value; e.target.value = '';
-    if (to === '') return;
-    state.slots[+to] = JSON.parse(JSON.stringify(slot()));
-    save(); renderSlot(+to); status(`Copied to display ${+to + 1}.`);
+}
+
+// ---------- app theme (dark / light / auto) ----------
+// The controller UI only. The card render stays white-on-black (it mirrors the b/w tag).
+
+const THEME_KEY = 'tablecards.theme';
+const THEME_CYCLE = ['dark', 'light', 'auto'];
+const THEME_ICON = { dark: '🌙', light: '☀️', auto: '🌗' };
+const THEME_NAME = { dark: 'Dark', light: 'Light', auto: 'Auto (follow phone)' };
+
+function applyTheme(t) {
+  if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;   // auto: follow the OS
+  const btn = $('theme');
+  if (btn) { btn.textContent = THEME_ICON[t]; btn.title = `Theme: ${THEME_NAME[t]} — tap to change`; }
+}
+
+function wireTheme() {
+  let t;
+  try { t = localStorage.getItem(THEME_KEY) || 'dark'; } catch { t = 'dark'; }
+  if (!THEME_CYCLE.includes(t)) t = 'dark';
+  applyTheme(t);
+  $('theme').onclick = () => {
+    t = THEME_CYCLE[(THEME_CYCLE.indexOf(t) + 1) % THEME_CYCLE.length];
+    try { localStorage.setItem(THEME_KEY, t); } catch { }
+    applyTheme(t);
+    status(`Theme: ${THEME_NAME[t]}.`);
   };
-  $('fullBtn').onclick = openFull;
-  $('shareBtn').onclick = shareImage;
-  $('saveBtn').onclick = saveImage;
-  $('full').onclick = closeFull;
 }
 
-// ---------- share (hand the picture to another app, e.g. an NFC tag's) ----------
+// ---------- copy-exception templates ----------
+// A template is a saved set of copy exceptions (the slot's `ov`). Tap one to apply it to the
+// active card in one touch — e.g. Scarab God: search, tap "4/4 Zombie", Send to tag.
 
-async function imageFile() {
-  const s = slot(); if (!s.card) return null;
-  const cv = canvases[state.active], name = faceOf(s).name;
-  const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
-  return new File([blob], `${name.replace(/[^\w]+/g, '-').toLowerCase()}-${cv.width}x${cv.height}.png`, { type: 'image/png' });
+const TPL_KEY = 'tablecards.templates.v1';
+const SEED_TPLS = [
+  { name: '4/4 Zombie', ov: parseExcept('4/4 black Zombie') },   // The Scarab God
+  { name: 'Token', ov: parseExcept('token') },
+];
+let templates = loadTemplates();
+
+function loadTemplates() {
+  try { const t = JSON.parse(localStorage.getItem(TPL_KEY) || 'null'); if (Array.isArray(t)) return t; }
+  catch { /* private window etc. */ }
+  return SEED_TPLS.map((d) => ({ name: d.name, ov: { ...blankOv(), ...d.ov } }));
+}
+const saveTemplates = () => { try { localStorage.setItem(TPL_KEY, JSON.stringify(templates)); } catch { } };
+
+// A short human label for a set of exceptions, used as the default template name.
+function ovLabel(ov) {
+  const bits = [];
+  if (ov.p !== '' || ov.t !== '') bits.push(`${ov.p || '?'}/${ov.t || '?'}`);
+  if (ov.colors && ov.colors.length) bits.push(ov.colors.join(''));
+  else if (ov.colors && ov.colors.length === 0) bits.push('colorless');
+  if (ov.types) bits.push(ov.types);
+  if (ov.subs) bits.push(ov.subs);
+  if (ov.token) bits.push('Token');
+  if (ov.notLegendary) bits.push('non-legendary');
+  if (ov.addText) bits.push('+' + ov.addText);
+  if (ov.name) bits.push(`"${ov.name}"`);
+  return bits.join(' ');
 }
 
-async function shareImage() {
-  const file = await imageFile(); if (!file) return;
-  if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: faceOf(slot()).name }); }
-    catch (e) { if (e.name !== 'AbortError') status('Share: ' + e.message, true); }
-    return;
-  }
-  saveFile(file);   // no share sheet (e.g. desktop)
+function buildTemplates() {
+  const bar = $('tplBar');
+  bar.innerHTML = '';
+  const lbl = document.createElement('span');
+  lbl.className = 'tplLabel'; lbl.textContent = 'Templates:';
+  bar.appendChild(lbl);
+  templates.forEach((t, i) => {
+    const chip = document.createElement('span');
+    chip.className = 'tpl';
+    const apply = document.createElement('button');
+    apply.className = 'tplApply'; apply.textContent = t.name; apply.title = ovLabel(t.ov) || t.name;
+    apply.onclick = () => applyTemplate(i);
+    const del = document.createElement('button');
+    del.className = 'tplDel'; del.textContent = '×'; del.title = 'Delete this template';
+    del.onclick = (e) => {
+      e.stopPropagation();
+      if (!confirm(`Delete template “${t.name}”?`)) return;
+      templates.splice(i, 1); saveTemplates(); buildTemplates();
+    };
+    chip.append(apply, del);
+    bar.appendChild(chip);
+  });
+  const add = document.createElement('button');
+  add.className = 'tplAdd'; add.textContent = '＋ Save';
+  add.title = 'Save the current copy exceptions as a template';
+  add.onclick = saveCurrentTemplate;
+  bar.appendChild(add);
 }
 
-async function saveImage() { const file = await imageFile(); if (file) saveFile(file); }
-
-function saveFile(file) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(file); a.download = file.name; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  status(`Saved ${file.name}.`);
+function applyTemplate(i) {
+  const t = templates[i]; if (!t) return;
+  slot().ov = { ...blankOv(), ...t.ov };
+  $('except').value = '';
+  changed(true);
+  status(slot().card ? `Applied “${t.name}”.` : `“${t.name}” set — it applies once you pick a card.`);
 }
 
-// ---------- full screen (phone as the display) ----------
-
-let wakeLock = null;
-async function openFull() {
-  if (!slot().card) return;
-  $('full').classList.add('open'); refreshFull();
-  try { await document.documentElement.requestFullscreen?.(); } catch { }
-  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { }
-}
-function refreshFull() {
-  const f = $('full'); if (!f.classList.contains('open')) return;
-  const src = canvases[state.active];
-  let c = f.querySelector('canvas');
-  if (!c) { c = document.createElement('canvas'); f.appendChild(c); }
-  c.width = src.width; c.height = src.height; c.getContext('2d').drawImage(src, 0, 0);
-  c.style.width = Math.min(innerWidth, innerHeight * src.width / src.height) + 'px';
-}
-function closeFull() {
-  $('full').classList.remove('open');
-  try { if (document.fullscreenElement) document.exitFullscreen(); } catch { }
-  try { wakeLock?.release(); } catch { } wakeLock = null;
+function saveCurrentTemplate() {
+  const ov = slot().ov;
+  const label = ovLabel(ov);
+  if (!label) { status('Set some copy exceptions first, then save them as a template.', true); return; }
+  const name = (prompt('Name this template:', label) || '').trim();
+  if (!name) return;
+  const at = templates.findIndex((t) => t.name.toLowerCase() === name.toLowerCase());
+  const entry = { name, ov: { ...ov } };
+  if (at >= 0) templates[at] = entry; else templates.push(entry);
+  saveTemplates(); buildTemplates();
+  status(`Saved template “${name}”.`);
 }
 
 // ---------- search ----------
@@ -872,7 +927,8 @@ async function lookupName(name, exact) {
       } catch { /* keep the first print */ }
     }
     place(c);
-  } catch (e) { status(e.status === 404 ? `No card found for “${name}”.` : e.message, true); }
+    return true;
+  } catch (e) { status(e.status === 404 ? `No card found for “${name}”.` : e.message, true); return false; }
 }
 
 function place(c) {
@@ -920,11 +976,67 @@ function handleShare() {
   search(link ? link[0] : (p.get('title') || p.get('text') || '').replace(/\s*[·|-]\s*Scryfall.*$/i, ''));
 }
 
+// ---------- NFC sender (the Android wrapper app injects window.AndroidNFC) ----------
+
+// Build the 400x300 1-bit panel framebuffer for the EZ Sign tag: 15000 bytes, 50 bytes/row,
+// MSB = leftmost pixel, bit 1 = white (bit 0 = black). The portrait card render is rotated 90°
+// clockwise to fill the landscape panel (tag is mounted upright/portrait).
+function panelFramebuffer() {
+  const PW = 400, PH = 300, ROWB = 50;
+  const src = canvases[state.active];
+  const tmp = document.createElement('canvas'); tmp.width = PW; tmp.height = PH;
+  const t = tmp.getContext('2d', { willReadFrequently: true });
+  t.fillStyle = '#fff'; t.fillRect(0, 0, PW, PH);
+  t.save();
+  t.translate(PW, 0); t.rotate(Math.PI / 2);   // drawing space becomes PH×PW (300×400)
+  t.drawImage(src, 0, 0, PH, PW);
+  t.restore();
+  const d = t.getImageData(0, 0, PW, PH).data;
+  const buf = new Uint8Array(ROWB * PH);
+  for (let y = 0; y < PH; y++) for (let x = 0; x < PW; x++) {
+    const i = (y * PW + x) * 4;
+    const lum = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+    if (lum >= 128) buf[y * ROWB + (x >> 3)] |= (0x80 >> (x & 7));   // white -> bit 1
+  }
+  return buf;
+}
+
+function toBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+function sendToTag() {
+  const s = slot();
+  if (!s.card) { status('Pick a card first.', true); return; }
+  if (s.target !== 'nfc') status('Tip: pick the “NFC tag” display for a clean black-and-white image.');
+  try {
+    window.AndroidNFC.send(toBase64(panelFramebuffer()), faceOf(s).name);
+    status('Tap the tag to the phone…');
+  } catch (e) { status('Send failed: ' + e.message, true); }
+}
+
+function wireNfcSender() {
+  const nfc = window.AndroidNFC;
+  if (!nfc || !nfc.available || !nfc.available()) return;   // only inside the wrapper app
+  const btn = $('sendBtn');
+  btn.disabled = false;
+  btn.textContent = 'Send to tag';
+  btn.title = 'Send this card to the EZ Sign NFC tag';
+  btn.onclick = sendToTag;
+  window.tcnfcStatus = (m) => status(m);
+  window.tcnfcResult = (ok, m) => status(m, !ok);
+}
+
 // ---------- start ----------
 
+wireTheme();
 buildSlots();
 buildColors();
+buildTemplates();
 wireUI();
+wireNfcSender();
 wireSearch();
 syncUI();
 for (let i = 0; i < SLOT_COUNT; i++) renderSlot(i);

@@ -13,11 +13,17 @@
   --line:#353a45; --accent:#e04b8a; --accent-soft:#e04b8a33; --ok:#4caf7a;
   color-scheme:dark;
 }
+/* Auto: follow the OS unless a theme is pinned. */
 @media (prefers-color-scheme: light){
   :root:not([data-theme="dark"]){
     --bg:#f3f1ec; --panel:#ffffff; --panel2:#ece9e2; --text:#1d1f24; --muted:#636a75;
     --line:#d8d4ca; --accent:#c2185b; --accent-soft:#c2185b22; color-scheme:light;
   }
+}
+/* Pinned light (overrides a dark OS). Pinned dark just uses the :root defaults above. */
+:root[data-theme="light"]{
+  --bg:#f3f1ec; --panel:#ffffff; --panel2:#ece9e2; --text:#1d1f24; --muted:#636a75;
+  --line:#d8d4ca; --accent:#c2185b; --accent-soft:#c2185b22; color-scheme:light;
 }
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--text);
@@ -37,7 +43,7 @@ label{font-size:.82rem;color:var(--muted);display:block;margin-bottom:3px}
 .search{position:sticky;top:0;z-index:5;background:var(--bg);padding:10px 0 8px}
 .searchrow{display:flex;gap:6px}
 .searchrow input{font-size:1.05rem;padding:11px 12px}
-#mic{flex:0 0 auto;width:48px;font-size:1.2rem;padding:0}
+#mic,#theme{flex:0 0 auto;width:48px;font-size:1.2rem;padding:0}
 #mic.listening{background:var(--accent);border-color:var(--accent);color:#fff}
 #suggest{list-style:none;margin:4px 0 0;padding:0;background:var(--panel);border:1px solid var(--line);
   border-radius:10px;max-height:46vh;overflow:auto;display:none}
@@ -47,6 +53,15 @@ label{font-size:.82rem;color:var(--muted);display:block;margin-bottom:3px}
 #suggest li button small{color:var(--muted);margin-left:6px}
 #status{min-height:1.2em;font-size:.85rem;color:var(--muted);margin-top:4px}
 #status.err{color:#ff7a7a}
+
+/* copy-exception templates: one-tap presets */
+.tpls{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 10px}
+.tplLabel{font-size:.82rem;color:var(--muted);margin-right:2px}
+.tpl{display:inline-flex;align-items:stretch;border:1px solid var(--line);border-radius:999px;overflow:hidden;background:var(--panel2)}
+.tpl .tplApply{border:0;border-radius:0;background:none;padding:7px 12px;font-weight:600}
+.tpl .tplDel{border:0;border-radius:0;background:none;color:var(--muted);padding:0 9px 0 2px;font-size:1.15rem;line-height:1}
+.tpl .tplDel:active{color:var(--accent)}
+.tplAdd{padding:7px 12px;border-radius:999px;font-size:.9rem}
 
 /* slots */
 .slots{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:6px 0 10px}
@@ -88,6 +103,11 @@ summary small{font-weight:400;color:var(--accent);margin-left:6px}
 #full.open{display:flex}
 #full canvas{max-width:100vw;max-height:100vh;width:auto;height:auto}
 </style>
+<script>
+/* Pin the saved theme before first paint so there's no flash. Default: dark. */
+try { var _t = localStorage.getItem('tablecards.theme') || 'dark';
+  if (_t === 'light' || _t === 'dark') document.documentElement.dataset.theme = _t; } catch (e) { }
+</script>
 </head>
 <body>
 <div class="wrap">
@@ -96,6 +116,7 @@ summary small{font-weight:400;color:var(--accent);margin-left:6px}
     <div class="searchrow">
       <input id="q" type="search" placeholder="Card name, Scryfall search or link" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
       <button id="mic" title="Say the card name" aria-label="Say the card name">🎤</button>
+      <button id="theme" title="Theme" aria-label="Change theme">🌙</button>
     </div>
     <ul id="suggest"></ul>
     <div id="status"></div>
@@ -105,22 +126,17 @@ summary small{font-weight:400;color:var(--accent);margin-left:6px}
 
   <div class="preview" id="preview"></div>
 
+  <div class="tpls" id="tplBar"></div>
+
   <div class="bar">
     <div class="seg" id="viewSeg">
       <button data-view="image">Card image</button>
       <button data-view="text">Large text</button>
     </div>
     <button id="faceBtn" hidden>Flip face</button>
-    <select id="target" title="Display this slot is shown on"></select>
   </div>
   <div class="bar">
-    <button id="fullBtn">Full screen</button>
-    <button id="saveBtn" title="Save the picture to Downloads, e.g. to load into the NFC tag's app">Save image</button>
-    <button id="shareBtn" title="Send the picture to another app">Share image</button>
     <button id="sendBtn" class="primary" disabled title="Comes with the display hardware">Send to display</button>
-    <select id="copyTo" title="Copy this slot to another">
-      <option value="">Copy to…</option>
-    </select>
     <button id="clearBtn">Clear</button>
   </div>
 
@@ -172,8 +188,6 @@ summary small{font-weight:400;color:var(--accent);margin-left:6px}
 
   <p class="muted">Card data and images from <a href="https://scryfall.com" style="color:inherit">Scryfall</a>. Your phone talks to Scryfall directly; nothing is relayed.</p>
 </div>
-
-<div id="full"></div>
 
 <script src="app.js"></script>
 </body>
