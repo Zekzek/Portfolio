@@ -142,6 +142,7 @@ function unreadIn(effects: Effect[], face: Face): string[] {
   let chose = false;
   return effects.flatMap((e) => {
     if (e.k === "forge") {
+      if (e.api === "Pump" && e.p.Defined === "You") return ["what it gives you"];
       if (/^(Targeted|ParentTarget)/.test(e.p.Defined ?? "") && !e.p.ValidTgts && !chose) {
         return e.p.RemoveCreatureTypes && e.p.Power == null ? [] : ["its target"]; // losing its creature types changes nothing here
       }
@@ -152,6 +153,7 @@ function unreadIn(effects: Effect[], face: Face): string[] {
       const all = /^Valid (.+)$/.exec(e.p.Defined ?? "")?.[1];
       return [...unreadTerms(e.p.ValidTgts), ...unreadTerms(all), ...unreadTerms(e.p.ValidCards)];
     }
+    if (e.k === "token" && typeof e.pt === "string" && !readsAmount(e.pt)) return [e.pt];
     if (!("n" in e) || typeof e.n !== "string") return [];
     if (e.n.startsWith("Count$")) return readsAmount(e.n.replace(/^Count\$(?=PlayerCount)/, "")) ? [] : [e.n];
     // "X" chosen as it's cast is the engine's to choose; another unread amount counts as 1.
@@ -174,11 +176,25 @@ function amount(v: string | undefined, face: Face, fallback = 1): Amount {
   if (sv && /LifeTotal\/HalfUp/.test(sv)) return "halfLife";
   if (sv && /^Number\$(\d+)/.test(sv)) return Number(/^Number\$(\d+)/.exec(sv)![1]);
   if (sv && /^PlayerCount(Opponents\$Amount|PropertyYou\$OpponentsAttackedThisTurn)$/.test(sv)) return `Count$${sv}` as Amount;
+  if (sv && /^Count\$ThisTurnEntered_/.test(sv) && readsAmount(sv)) return sv; // what left the battlefield this turn (Vren)
   return `?${v}`;
 }
 
-/** "c_a_treasure_sac", "g_1_1_insect", "w_1_1_tribble_noblock" -> what the engine makes. */
+/** Token scripts with abilities their names don't tell: the lines of Forge's token script that matter. */
+const TOKEN_LINES: Record<string, string[]> = {
+  // Vren, the Relentless's Rats.
+  b_1_1_rat_relentless: ["S:Mode$ Continuous | Affected$ Card.Self | AddPower$ X | AddToughness$ X | Description$ This token gets +1/+1 for each other Rat you control.", "SVar:X:Count$Valid Rat.YouCtrl+Other"],
+};
+
+/** "c_a_treasure_sac", "g_1_1_insect", "w_1_1_tribble_noblock" -> what the engine makes, with the static abilities
+ *  of the tokens listed in TOKEN_LINES. */
 function token(script: string, n: Amount, tapped: boolean): Effect | null {
+  const t = tokenOf(script, n, tapped);
+  const lines = TOKEN_LINES[script];
+  if (t?.k === "token" && lines) t.statics = genericStatics(parseScript([`Name:${t.type}`, `Types:Creature ${t.type}`, ...lines].join("\n")).faces[0]);
+  return t;
+}
+function tokenOf(script: string, n: Amount, tapped: boolean): Effect | null {
   if (script === "lightning_rager") return { k: "token", n, power: 5, toughness: 1, type: "Elemental", name: "Lightning Rager", kw: ["Trample", "Haste"], sacEnd: true, tapped };
   if (script === "cordyceps_infected") return { k: "token", n, power: 1, toughness: 1, type: "Fungus", name: "Cordyceps Infected", tapped };
   if (/treasure/.test(script)) return { k: "treasure", n, tapped };
@@ -226,7 +242,7 @@ function oppKinds(valid: string): Opp[] {
   return out;
 }
 
-const HARMLESS = new Set(["Cleanup", "GainLife", "LoseLife", "ChooseType", "ChooseColor", "StoreSVar", "Reveal", "RearrangeTopOfLibrary", "Scry", "Shuffle"]);
+const HARMLESS = new Set(["Cleanup", "GainLife", "LoseLife", "ChooseType", "ChooseEvenOdd", "ChooseColor", "StoreSVar", "Reveal", "RearrangeTopOfLibrary", "Scry", "Shuffle"]);
 
 /** "Any", "Creature.nonBlack", "Artifact,Creature", "Player,Planeswalker", "Permanent.nonLand+Other" -> what a removal spell can hit. */
 export function targetSpec(valid: string): TargetSpec {
@@ -274,7 +290,46 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
     out.effects.push({ k: "counters", n: amount(p.CounterNum, face), who: "best" });
     return out;
   }
+  // "Choose two target creatures controlled by the same player. Exile one of those creatures and put two +1/+1
+  // counters on the other." (Cannibalize)
+  if (api === "TargetOnly" && p.ValidTgts === "Creature" && p.TargetMin === "2" && p.TargetMax === "2" && p.TargetsWithSameController === "True" && p.SubAbility) {
+    const choose = params(face.svars[p.SubAbility] ?? "");
+    const ex = params(face.svars[choose.SubAbility ?? ""] ?? "");
+    const put = params(face.svars[ex.SubAbility ?? ""] ?? "");
+    if (choose.$api === "ChooseCard" && ex.$api === "ChangeZone" && ex.Destination === "Exile" && put.$api === "PutCounter" && put.CounterType === "P1P1" && !put.SubAbility) {
+      for (const s of [p.SubAbility, choose.SubAbility, ex.SubAbility]) if (s) seen.add(s);
+      out.hold = "needs an opponent's permanent to target";
+      out.effects.push({ k: "removal", how: "exile", target: targetSpec("Creature.OppCtrl"), pair: Number(put.CounterNum ?? 1) || 1 });
+      return out;
+    }
+  }
+  // "Each other player sacrifices a creature" (Grave Pact, Dictate of Erebos).
+  if (api === "Sacrifice" && /^Player\.(Other|Opponent)$/.test(p.Defined ?? "") && p.SacValid === "Creature" && !p.Amount) { out.effects.push({ k: "edict" }); return out; }
+  // "Target opponent exiles a creature they control [with the greatest mana value]" (End of the Hunt), "...and their
+  // graveyard" (Strategic Betrayal): they choose which.
+  if (api === "ChooseCard" && p.ValidTgts === "Opponent" && /^Creature\.TargetedPlayerCtrl(\+cmcEQX)?(,Planeswalker\.TargetedPlayerCtrl(\+cmcEQX)?)?$/.test(p.Choices ?? "") && p.SubAbility) {
+    const sub = params(face.svars[p.SubAbility] ?? "");
+    const greatest = /cmcEQX/.test(p.Choices!) && /GreatestCardManaCost/.test(face.svars.X ?? "");
+    const one = sub.$api === "ChangeZone" && sub.Defined === "ChosenCard" && sub.Destination === "Exile" && !sub.SubAbility;
+    const andYard = sub.$api === "ChangeZoneAll" && sub.Destination === "Exile" && /^Card\.ChosenCard,Card\.TargetedPlayerOwn\+inZoneGraveyard$/.test(sub.ChangeType ?? "") && !sub.SubAbility;
+    if ((one || andYard) && (greatest || !/cmcEQX/.test(p.Choices!))) {
+      seen.add(p.SubAbility);
+      out.effects.push({ k: "edict", target: true, exile: true, ...(greatest ? { greatest } : {}), ...(andYard ? { graveyard: true } : {}) });
+      return out;
+    }
+  }
   if (api === "DealDamage" && p.Defined === "TriggeredAttackerController") { out.effects.push({ k: "faceDamage", n: amount(p.NumDmg, face), who: "attacker" }); return out; }
+  // "Until your next turn, target creature an opponent controls can't be blocked. Goad that creature." (Sly Instigator)
+  if (api === "Effect" && p.ValidTgts && p.RememberObjects === "Targeted" && p.Duration === "UntilYourNextTurn" && p.SubAbility) {
+    const st = (p.StaticAbilities ?? "").split(",").map((k) => params(face.svars[k] ?? ""));
+    const sub = params(face.svars[p.SubAbility] ?? "");
+    if (st.length === 1 && st[0].Mode === "CantBlockBy" && st[0].ValidAttacker === "Card.IsRemembered" && !st[0].ValidBlocker && sub.$api === "Goad" && sub.Defined === "Targeted" && !sub.SubAbility) {
+      seen.add(p.SubAbility);
+      out.hold = "needs an opponent's permanent to target";
+      out.effects.push({ k: "forge", api: "Goad", p: { $api: "Goad", ValidTgts: p.ValidTgts, Unblockable: "True" }, svars: face.svars });
+      return out;
+    }
+  }
   if (api === "Effect" && p.ValidTgts && /Self/.test(p.RememberObjects ?? "") && (p.StaticAbilities ?? "").split(",").some((k) => /Goad\$ True/.test(face.svars[k] ?? ""))) {
     out.effects.push({ k: "forge", api: "GoadWhile", p, svars: face.svars });
     return out;
@@ -294,6 +349,20 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
   }
   if (api === "Animate" || api === "Attach" || api === "Fight" || api === "TapAll") { out.effects.push({ k: "forge", api: api!, p, svars: face.svars }); return out; }
   if (api === "Untap" && /^Land\.YouCtrl/.test(p.ValidTgts ?? "")) { out.effects.push({ k: "mana", n: 1 }); return out; }
+  // "Starting with you, each player may pay any amount of life. Repeat this process until no one pays life. Each player
+  // creates a 1/1 Rat for each 1 life they paid this way." (Plague of Vermin)
+  if (api === "Repeat" && p.RepeatSubAbility && p.SubAbility) {
+    const all = Object.values(face.svars).join("\n");
+    const each = params(face.svars[p.SubAbility] ?? "");
+    const tok = params(face.svars[each.RepeatSubAbility ?? ""] ?? "");
+    const auction = /\bChooseNumber\b.*\bMax\$ LifeTotal\b/.test(all) && /UnlessCost\$ PayLife<X>/.test(all) && face.svars.LifeTotal === "PlayerCountRemembered$LifeTotal";
+    const t = auction && each.$api === "RepeatEach" && each.RepeatPlayers === "Player" && tok.$api === "Token" && tok.TokenOwner === "Remembered" && /SVarAmount$/.test(face.svars[tok.TokenAmount ?? ""] ?? "") ? tokenOf(tok.TokenScript ?? "", 1, false) : null;
+    if (t?.k === "token") {
+      for (const k of Object.keys(face.svars)) seen.add(k);
+      out.effects.push({ k: "lifeAuction", token: { power: t.power, toughness: t.toughness, type: t.type } });
+      return out;
+    }
+  }
   if (api === "Repeat" && p.RepeatSubAbility && face.svars[p.RepeatSubAbility] && !seen.has(p.RepeatSubAbility)) {
     seen.add(p.RepeatSubAbility);
     const r = chain(params(face.svars[p.RepeatSubAbility]), face, seen);
@@ -303,6 +372,54 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
   }
   if (api === "DealDamage" && /TriggeredDefender|Player\.Opponent|^Opponent/.test(p.Defined ?? "")) {
     out.effects.push({ k: "faceDamage", n: amount(p.NumDmg, face), who: /TriggeredDefender/.test(p.Defined!) ? "defender" : "each" });
+    return out;
+  }
+  // "Target opponent creates three 0/1 Goats" (Clackbridge Troll): a gift, to the opponent it suits best.
+  if (api === "Token" && p.TokenOwner === "Targeted" && /^(Player\.)?Opponent$/.test(p.ValidTgts ?? "") && !Object.keys(p).some((k) => /^Condition/.test(k))) {
+    const t = token(p.TokenScript ?? "", amount(p.TokenAmount, face), p.TokenTapped === "True");
+    if (t?.k === "token") { out.effects.push({ ...t, to: "opponent" }); return out; }
+  }
+  // "For each opponent, tap up to one target creature that player controls. Goad those creatures. Until your next
+  // turn, whenever any of those creatures deals combat damage to a player, draw a card." (Kang Dynasty)
+  if (api === "Tap" && /OppCtrl/.test(p.ValidTgts ?? "") && p.SubAbility) {
+    const sub = params(face.svars[p.SubAbility] ?? "");
+    const fx = sub.SubAbility ? params(face.svars[sub.SubAbility] ?? "") : {};
+    const trig = params(face.svars[fx.Triggers ?? ""] ?? "");
+    const draws = fx.$api === "Effect" && fx.RememberObjects === "Targeted" && fx.Duration === "UntilYourNextTurn" && !fx.SubAbility && !fx.StaticAbilities
+      && trig.Mode === "DamageDone" && trig.ValidSource === "Card.IsRemembered" && trig.ValidTarget === "Player" && trig.CombatDamage === "True" && /^DB\$ Draw\b/.test(face.svars[trig.Execute ?? ""] ?? "");
+    if (sub.$api === "Goad" && sub.Defined === "Targeted" && (!sub.SubAbility || draws)) {
+      seen.add(p.SubAbility);
+      if (sub.SubAbility) seen.add(sub.SubAbility);
+      out.hold = "needs an opponent's permanent to target";
+      out.effects.push({ k: "forge", api: "Goad", p: { $api: "Goad", ValidTgts: p.ValidTgts!, Tap: "True", ...(p.TargetsForEachPlayer === "True" ? { PerPlayer: "True" } : p.TargetMax ? { TargetMax: p.TargetMax } : {}), ...(draws ? { DrawOnDamage: "True" } : {}) }, svars: face.svars });
+      return out;
+    }
+  }
+  // "Goad target creature. Whenever that creature attacks one of your opponents this turn, you draw a card." (Maeve,
+  // Insidious Singer): worth doing on the turn of the creature's controller, before they attack.
+  if (api === "Goad" && p.ValidTgts && p.SubAbility) {
+    const fx = params(face.svars[p.SubAbility] ?? "");
+    const trig = params(face.svars[fx.Triggers ?? ""] ?? "");
+    if (fx.$api === "Effect" && fx.RememberObjects === "Targeted" && !fx.Duration && !fx.SubAbility && !fx.StaticAbilities && trig.Mode === "Attacks" && trig.ValidCard === "Creature.IsRemembered" && trig.Attacked === "Opponent" && /^DB\$ Draw\b/.test(face.svars[trig.Execute ?? ""] ?? "")) {
+      seen.add(p.SubAbility);
+      const { SubAbility: _, ...rest } = p;
+      out.hold = "needs an opponent's permanent to target";
+      out.effects.push({ k: "forge", api: "Goad", p: { ...rest, AttackDraw: "True" }, svars: face.svars });
+      return out;
+    }
+  }
+  // "Any opponent may sacrifice a creature. If a player does, tap ~, [you gain 3 life, and you draw a card]"
+  // (Clackbridge Troll): an opponent's choice, then what follows.
+  if (api === "Tap" && /^(Self|Card\.Self)$/.test(p.Defined ?? "") && /^Sac<1\/Creature>$/.test(p.UnlessCost ?? "") && p.UnlessPayer === "Player.Opponent" && p.UnlessSwitched === "True" && p.UnlessResolveSubs === "WhenPaid") {
+    const then = p.SubAbility && face.svars[p.SubAbility] ? chain(params(face.svars[p.SubAbility]), face, seen) : { effects: [], ignored: [], hold: null };
+    if (p.SubAbility) seen.add(p.SubAbility);
+    out.effects.push({ k: "oppMaySac", then: then.effects });
+    out.ignored.push(...then.ignored);
+    return out;
+  }
+  // "When ~ is put into a graveyard from the battlefield, return it to its owner's hand" (Eye of Nidhogg).
+  if (api === "ChangeZone" && p.Origin === "Graveyard" && p.Destination === "Hand" && /^Triggered(NewCardLKICopy|Card)$/.test(p.Defined ?? "") && !p.SubAbility) {
+    out.effects.push({ k: "forge", api: "ToHand", p, svars: face.svars });
     return out;
   }
   // Steps that help someone else (the countered spell's controller, the exiled creature's owner) aren't ours.
@@ -410,6 +527,23 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
       if (origin === "Stack") break; // the spell shuffles or exiles itself (Green Sun's Zenith, Temporal Trespass)
       if (targetsOthers && origin === "Battlefield") {
         out.hold = "needs an opponent's permanent to target";
+        // Exiled and returned (Planar Incision now, Hide on the Ceiling at the next end step); X targets (Hide on the
+        // Ceiling, Curse of the Swine), each with a token for its controller (Curse of the Swine's Boar).
+        if (dest === "Exile" && p.SubAbility) {
+          const sub = params(face.svars[p.SubAbility] ?? "");
+          const now = sub.$api === "ChangeZone" && sub.Origin === "Exile" && sub.Destination === "Battlefield" && /^Remembered/.test(sub.Defined ?? "");
+          const end = sub.$api === "DelayedTrigger" && sub.Mode === "Phase" && sub.Phase === "End of Turn" && /Origin\$ Exile.*Destination\$ Battlefield/.test(face.svars[sub.Execute ?? ""] ?? "");
+          const each = sub.$api === "RepeatEach" ? tokenOf(params(face.svars[sub.RepeatSubAbility ?? ""] ?? "").TokenScript ?? "", 1, false) : null;
+          const x = p.TargetMin === "X" && p.TargetMax === "X";
+          // "Exile any number of target creatures" (Hour of Need, with strive paying for each beyond the first).
+          const any = p.TargetMin === "0" && p.TargetMax === "X" && face.svars.X === "Count$Valid Creature";
+          if (now || end || (each?.k === "token" && (x || any))) {
+            out.effects.push({ k: "removal", how: "exile", target: targetSpec(p.ValidTgts!), ...(now ? { back: "now" as const, ...(sub.WithCountersType === "P1P1" ? { counter: true } : {}) } : end ? { back: "end" as const } : {}),
+              ...(x ? { targets: "X" as const } : any ? { targets: "any" as const } : {}), ...(each?.k === "token" ? { token: { power: each.power, toughness: each.toughness, type: each.type, ...(each.kw ? { kw: each.kw } : {}) } } : {}) });
+            for (let s: string | undefined = p.SubAbility; s && face.svars[s] && !seen.has(s); s = params(face.svars[s]).SubAbility) seen.add(s);
+            break;
+          }
+        }
         if (dest === "Exile" || dest === "Hand" || dest === "Library") {
           const sub = peek(p, face);
           out.effects.push({ k: "removal", how: dest === "Hand" ? "bounce" : "exile", target: targetSpec(p.ValidTgts!), ...(sub.$api === "GainLife" && /Targeted/.test(sub.Defined ?? "") ? { lifeForPower: true } : {}), ...(p.Duration === "UntilHostLeavesPlay" ? { until: true } : {}) });
@@ -423,13 +557,21 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
     }
     case "ChangeZoneAll":
       if (p.Origin === "Graveyard" && p.Destination === "Battlefield" && /^Land/.test(p.ChangeType ?? "")) out.effects.push({ k: "landsFromGraveyard", tapped: p.Tapped === "True" });
+      // "Exile each creature [with mana value of the chosen quality]" (Extinction Event).
+      else if (p.Origin === "Battlefield" && p.Destination === "Exile" && /^Creature(\.cmcChosenEvenOdd)?$/.test(p.ChangeType ?? "")) {
+        out.hold = "board wipe: only hits our own creatures";
+        out.effects.push({ k: "wipe", how: "exile", types: ["Creature"], ...(/ChosenEvenOdd/.test(p.ChangeType!) ? { parity: true as const } : {}) });
+      }
       else out.ignored.push(desc);
       break;
     case "Token": {
       // Hit the Mother Lode's leftover Treasures. ("The first or second time this turn" is the trigger's own limit.)
       const nth = p.ConditionCheckSVar && /^Count\$ResolvedThisTurn/.test(face.svars[p.ConditionCheckSVar] ?? "") && /^L[ET]\d+$/.test(p.ConditionSVarCompare ?? "");
       if (!nth && Object.keys(p).some((k) => /^Condition/.test(k))) break;
-      const t = token(p.TokenScript ?? "", amount(p.TokenAmount, face), p.TokenTapped === "True");
+      // "An X/X token": its size is worked out as it's made.
+      const sized = /^[wubrgc]+_x_x_/.test(p.TokenScript ?? "") && !!p.TokenPower && p.TokenPower === p.TokenToughness;
+      const t = token(sized ? p.TokenScript.replace("_x_x_", "_0_0_") : p.TokenScript ?? "", amount(p.TokenAmount, face), p.TokenTapped === "True");
+      if (sized && t?.k === "token") t.pt = amount(p.TokenPower, face);
       if (t && t.k === "token" && p.TokenAttacking) t.attacking = true;
       // "That player creates ...": whose turn it is, or who's attacking.
       if (t && t.k === "token" && p.TokenOwner === "TriggeredPlayer") t.to = "player";
@@ -518,7 +660,16 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
       if (p.TargetType === "Spell" || !p.TargetType) {
         const v = p.ValidTgts ?? "Card";
         const unless = /^\d+$/.test(p.UnlessCost ?? "") ? Number(p.UnlessCost) : undefined;
-        out.effects.push({ k: "counter", what: /nonCreature/.test(v) ? "noncreature" : /^Creature/.test(v) ? "creature" : "any", ...(unless ? { unless } : {}) });
+        // "Counter target artifact, creature, or planeswalker spell" (Strix Serenade).
+        const list = v.split(",");
+        const types = list.length > 1 && list.every((t) => /^(Artifact|Creature|Planeswalker|Enchantment|Instant|Sorcery|Battle)$/.test(t)) ? list : undefined;
+        // "Its controller creates a 2/2 Bird" (Strix Serenade); "create X Treasures, where X is that spell's mana value" (Spell Swindle).
+        const sub = peek(p, face);
+        const g = sub.$api === "Token" && /^Targeted(Controller|Owner)$/.test(sub.TokenOwner ?? "") ? tokenOf(sub.TokenScript ?? "", 1, false) : null;
+        const gift = g?.k === "token" ? g : null;
+        const treasures = p.RememberCounteredCMC === "True" && sub.$api === "Token" && /treasure/.test(sub.TokenScript ?? "") && (!sub.TokenOwner || sub.TokenOwner === "You") && face.svars[sub.TokenAmount ?? ""] === "Count$RememberedNumber";
+        if ((gift || treasures) && p.SubAbility) seen.add(p.SubAbility);
+        out.effects.push({ k: "counter", what: /nonCreature/.test(v) ? "noncreature" : /^Creature/.test(v) ? "creature" : "any", ...(unless ? { unless } : {}), ...(types ? { types } : {}), ...(gift ? { gift: { power: gift.power, toughness: gift.toughness, type: gift.type, ...(gift.kw ? { kw: gift.kw } : {}) } } : {}), ...(treasures ? { treasures: true } : {}) });
       }
       break;
     }
@@ -526,7 +677,9 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
     case "DestroyAll":
     case "DamageAll":
       out.hold = "board wipe: only hits our own creatures";
-      if (/^Creature/.test(p.ValidCards ?? "")) out.effects.push(api === "DestroyAll" ? { k: "wipe", how: "destroy", types: ["Creature"], ...(p.NoRegen ? { noRegen: true } : {}) } : { k: "wipe", how: "damage", n: amount(p.NumDmg, face), types: ["Creature"] });
+      // "Destroy all creatures that aren't of the chosen type" (Kindred Dominance): the type is chosen as it resolves.
+      if (p.ValidCards === "Creature.IsNotChosenType") out.effects.push({ k: "wipe", how: "destroy", types: ["Creature"], exceptType: true });
+      else if (/^Creature/.test(p.ValidCards ?? "")) out.effects.push(api === "DestroyAll" ? { k: "wipe", how: "destroy", types: ["Creature"], ...(p.NoRegen ? { noRegen: true } : {}) } : { k: "wipe", how: "damage", n: amount(p.NumDmg, face), types: ["Creature"], ...(/^Player$/.test(p.ValidPlayers ?? "") ? { players: true } : {}) });
       else if (/^(Permanent\.nonLand|Card\.nonLand)/.test(p.ValidCards ?? "")) out.effects.push({ k: "wipe", how: "destroy", types: ["Permanent"] });
       break;
     case "PumpAll": {
@@ -591,7 +744,12 @@ function step(p: Params, face: Face, seen: Set<string>): Read {
       if (p.Defined === "You") break; // pain lands and talismans
       if (targetsOthers) {
         out.hold = "needs an opponent's permanent to target";
-        out.effects.push({ k: "removal", how: "damage", n: amount(p.NumDmg, face), target: targetSpec(p.ValidTgts!) });
+        // "That permanent's controller or that player creates a 1/1 Squirrel" (Acorn Catapult).
+        const sub = peek(p, face);
+        const g = sub.$api === "Token" && /^Targeted(OrController|Controller)$/.test(sub.TokenOwner ?? "") && !sub.SubAbility ? tokenOf(sub.TokenScript ?? "", 1, false) : null;
+        const gift = g?.k === "token" ? g : null;
+        if (gift && p.SubAbility) seen.add(p.SubAbility);
+        out.effects.push({ k: "removal", how: "damage", n: amount(p.NumDmg, face), target: targetSpec(p.ValidTgts!), ...(gift ? { token: { power: gift.power, toughness: gift.toughness, type: gift.type, ...(gift.kw ? { kw: gift.kw } : {}) } } : {}) });
         break;
       }
       out.ignored.push(desc);
@@ -811,6 +969,7 @@ function compileTrigger(t: Params, face: Face): GenTrigger | null {
     const ex = params(face.svars[t.Execute ?? ""] ?? "");
     const vc = t.ValidCard ?? "";
     if (t.Mode === "Phase" && t.Phase === "End of Turn" && ex.$api === "Sacrifice" && (ex.SacValid === "Self" || ex.Defined === "Self")) return null;
+    if (noCreaturesSac(t, face)) return null; // Player.endOfTurn
     if (/AttackersDeclared/.test(t.Mode ?? "") && t.AttackingPlayer === "You" && /CantBlockBy/.test(all) && /Creature\.attacking/.test(face.svars[t.Execute ?? ""] ?? "")) return null;
     if (t.TriggerZones === "Graveyard" && ex.$api === "ChangeZone" && ex.Origin === "Graveyard" && ex.Destination === "Battlefield") return null;
     if (t.Mode === "ChangesZoneAll" && t.Origin === "Library" && t.Destination === "Graveyard" && /^Creature\.YouOwn/.test(t.ValidCards ?? "")) return null;
@@ -838,13 +997,46 @@ function compileTrigger(t: Params, face: Face): GenTrigger | null {
 const RUN_TRIGGERS = new Set(["ChangesZone", "ChangesZoneAll", "Phase", "Attacks", "AttackersDeclared", "AttackersDeclaredOneTarget",
   "DamageDone", "DamageDoneOnce", "DamageDealtOnce", "SpellCast", "SpellCastOrCopy", "Sacrificed", "LifeGained", "Drawn"]);
 const RUN_STATICS = new Set(["MustAttack", "AttackRequirement", "Continuous", "CantAttack", "CantBlock", "CantBlockBy", "ReduceCost", "RaiseCost"]);
-const RUN_CONTINUOUS = new Set(["AddPower", "AddToughness", "AddKeyword", "AddTrigger", "AddStaticAbility", "AddAbility", "AddAllCreatureTypes", "Goad"]);
+const RUN_CONTINUOUS = new Set(["AddPower", "AddToughness", "AddKeyword", "AddTrigger", "AddStaticAbility", "AddAbility", "AddAllCreatureTypes", "Goad", "SetPower", "SetToughness"]);
 
 /** What of a card's triggers and statics the interpreter can't run. `oldGaps`: statics the slot readers left out
  *  (some, like extra land drops or Panharmonicon, are rules of their own that the slot reader handles). */
+/** Mirror of Life Trapping's trigger. */
+function mirrorTrigger(t: Params, face: Face): boolean {
+  const ex = face.svars[t.Execute ?? ""] ?? "";
+  const sub = params(face.svars[params(ex).SubAbility ?? ""] ?? "");
+  return t.Mode === "ChangesZone" && t.Destination === "Battlefield" && t.ValidCard === "Creature.wasCast" && /^DB\$ ChangeZone\b.*Destination\$ Exile.*Imprint\$ True/.test(ex)
+    && sub.$api === "ChangeZoneAll" && sub.Origin === "Exile" && sub.Destination === "Battlefield" && /ExiledWithSource/.test(sub.ChangeType ?? "");
+}
+
+/** "At the beginning of the end step, if no creatures are on the battlefield, sacrifice ~" (Pestilence). */
+function noCreaturesSac(t: Params, face: Face): boolean {
+  const ex = params(face.svars[t.Execute ?? ""] ?? "");
+  return t.Mode === "Phase" && t.Phase === "End of Turn" && t.IsPresent === "Creature" && t.PresentCompare === "EQ0" && ex.$api === "Sacrifice" && !ex.Defined && !ex.SacValid;
+}
+
+/** "When this creature dies, return it to the battlefield [tapped] [with a +1/+1 counter]", granted by an Animate. */
+function diesReturn(p: Params, face: Face): Effect | null {
+  const t = params(face.svars[p.Triggers ?? ""] ?? "");
+  if (t.Mode !== "ChangesZone" || t.Origin !== "Battlefield" || t.Destination !== "Graveyard" || t.ValidCard !== "Card.Self") return null;
+  const x = face.svars[t.Execute ?? ""] ?? "";
+  if (!/^DB\$ ChangeZone\b/.test(x) || !/Destination\$ Battlefield/.test(x)) return null;
+  const sub = params(face.svars[params(x).SubAbility ?? ""] ?? "");
+  const treasure = sub.$api === "Token" && /treasure/.test(sub.TokenScript ?? "") && (!sub.TokenOwner || sub.TokenOwner === "You") && !sub.SubAbility;
+  return { k: "diesReturn", tapped: /Tapped\$ True/.test(x), counter: /WithCountersType\$ P1P1/.test(x), ...(treasure ? { treasure: true } : {}) };
+}
+
+/** An Aura's "when enchanted permanent dies (or is put into exile), return that card to the battlefield" (Kaya's Ghostform). */
+function attachedReturn(t: Params, face: Face): boolean {
+  return t.Mode === "ChangesZone" && t.Origin === "Battlefield" && /Graveyard/.test(t.Destination ?? "") && /^Card\.(AttachedBy|EnchantedBy)$/.test(t.ValidCard ?? "")
+    && /^DB\$ ChangeZone\b.*Defined\$ TriggeredNewCardLKICopy.*Destination\$ Battlefield/.test(face.svars[t.Execute ?? ""] ?? "");
+}
+
 function interpreterGaps(face: Face, oldGaps: Set<string>): string[] {
   const out: string[] = [];
   for (const t of face.triggers) {
+    if (attachedReturn(t, face) || mirrorTrigger(t, face)) continue; // Player.removePerm, Player.mirrorTrap
+    if (/^DB\$ Cleanup\b/.test(face.svars[t.Execute ?? ""] ?? "") && !params(face.svars[t.Execute ?? ""] ?? "").SubAbility) continue; // only Forge's bookkeeping
     const c = compileTrigger(t, face);
     // Cards exiled by the card itself aren't followed (Valakut Exploration's damage at the end step).
     if (!c && t.Mode === "Phase" && /ExiledWithSource/.test(face.svars[t.Execute ?? ""] ?? "")) out.push((t.TriggerDescription ?? "").replace(/CARDNAME|NICKNAME/g, "~"));
@@ -870,7 +1062,9 @@ function interpreterGaps(face: Face, oldGaps: Set<string>): string[] {
     if (g.mode === "Continuous") {
       const keys = Object.keys(st).filter((k) => /^(Add|Set|Remove|Gain|Lose)/.test(k) && k !== "AddHiddenKeyword");
       const kws = (st.AddKeyword ?? "").split(" & ").filter(Boolean);
-      if (keys.some((k) => !RUN_CONTINUOUS.has(k)) || (st.AddAbility && !g.grantMana && !g.grantRegen) || kws.some((k) => !playsKeyword(k))) out.push(desc);
+      // Base power and toughness are applied as plain numbers only (Eye of Nidhogg's 4/2, not Daxos's devotion).
+      const unsetNum = (k: string) => /^Set(Power|Toughness)$/.test(k) && (!/^\d+$/.test(st[k] ?? "") || !!st.ExcludeZone || !!st.CharacteristicDefining);
+      if (keys.some((k) => !RUN_CONTINUOUS.has(k) || unsetNum(k)) || (st.AddAbility && !g.grantMana && !g.grantRegen) || kws.some((k) => !playsKeyword(k))) out.push(desc);
     }
   }
   return out;
@@ -1024,9 +1218,14 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
   m.convoke = kw.includes("Convoke") || undefined;
   m.improvise = kw.includes("Improvise") || undefined;
   m.rebound = kw.includes("Rebound") || undefined;
+  m.dredge = Number(/^Dredge:(\d+)$/.exec(kw.find((k) => k.startsWith("Dredge:")) ?? "")?.[1]) || undefined;
+  m.recover = undefined;
+  const counters = kw.map((k) => /^etbCounter:P1P1:(\w+)/.exec(k)?.[1]).find(Boolean);
+  m.etbCounters = counters && (/^\d+$/.test(counters) || readsAmount(face.svars[counters])) ? { n: counters, svars: face.svars } : undefined;
   m.etbXPower = kw.includes("etbCounter:P1P0:X") || undefined;
   const costOfKw = (name: string) => { const k = kw.find((x) => x.startsWith(`${name}:`)); return k ? forgeCost(k.slice(name.length + 1).split(":")[0]) : undefined; };
   m.cycling = costOfKw("Cycling")?.mana;
+  m.recover = costOfKw("Recover")?.mana;
   m.ninjutsu = costOfKw("Ninjutsu")?.mana;
   m.reconfigure = costOfKw("Reconfigure")?.mana;
   const ward = costOfKw("Ward");
@@ -1035,9 +1234,16 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     const c = costOfKw(name);
     return c && !c.other ? [{ way: name.toLowerCase() as Way, cost: c.mana, ...(["Offspring", "Kicker", "Strive"].includes(name) ? { extra: true } : {}) }] : [];
   });
+  if (kw.includes("Retrace")) ways.push({ way: "retrace", cost: m.cost });
   m.ways = ways.length ? ways : undefined;
   m.melee = kw.includes("Melee") || undefined;
-  const minor = [...new Set(kw.filter((k) => !playsKeyword(k)).map((k) => k.split(":")[0].trim()))];
+  // "As an additional cost, sacrifice a creature or pay {3}{B}" (Eaten Alive), "blight 1 or pay {3}" (Bogslither's
+  // Embrace): the mana is paid (the other choice isn't simulated, and is never cheaper here than it looks).
+  const altExtra = kw.map((k) => /^AlternateAdditionalCost:[^:]+:([^:]+)$/.exec(k)?.[1]).find(Boolean);
+  const altMana = altExtra ? forgeCost(altExtra) : undefined;
+  const paysAlt = !!altMana && !altMana.other && !altMana.tap && costValue(altMana.mana) > 0;
+  if (paysAlt) m.cost = { generic: m.cost.generic + altMana!.mana.generic, pips: [...m.cost.pips, ...altMana!.mana.pips], x: m.cost.x };
+  const minor = [...new Set(kw.filter((k) => !playsKeyword(k) && !(m.etbCounters && k.startsWith("etbCounter:P1P1:")) && !(paysAlt && k.startsWith("AlternateAdditionalCost:"))).map((k) => k.split(":")[0].trim()))];
   if (minor.length) m.minor = minor;
   if (kw.some((k) => /^ETBReplacement:Copy:/.test(k))) m.ignored.push("enters as a copy of something");
   m.ascend = kw.includes("Ascend") || undefined;
@@ -1069,6 +1275,8 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     }
     const eq = /^Equip:(.+)$/.exec(k);
     if (eq) m.equip = forgeCost(eq[1].split(":")[0]).mana;
+    const level3 = /^Class:3:[^:]+:\w+\$ (\w+)/.exec(k);
+    if (level3) { const t = params(face.svars[level3[1]] ?? ""); m.ignored.push(`Level 3: ${(t.TriggerDescription ?? t.Description ?? level3[1]).replace(/CARDNAME|NICKNAME/g, "~")}`); }
     // Class level 2: "Class:2:2 G:AddStaticAbility$ SLandPlay"
     const cl = /^Class:2:([^:]+):AddStaticAbility\$ (\w+)/.exec(k);
     if (cl) {
@@ -1121,6 +1329,8 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       const r = chain(a, face);
       if (c.discard) m.spell.push({ k: "discard", n: c.discard });
       if (c.sacLand) m.spell.push({ k: "sacLand" });
+      const sacOf = /(?:^| )Sac<1\/([A-Za-z]+(?:;[A-Za-z]+)+)(?:\/[^>]*)?>/.exec(a.Cost ?? "");
+      if (sacOf) m.spell.push({ k: "sacrifice", what: sacOf[1].split(";").join(","), cost: true });
       // An extra cost of sacrificing a creature (Ritual of the Machine) isn't paid here; hold it.
       if (c.sacCreature) m.hold ??= "needs a creature to sacrifice (not simulated)";
       m.spell.push(...r.effects);
@@ -1145,8 +1355,27 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
       const c = forgeCost(a.Cost);
       const r = chain(a, face);
       if (a.$api === "Attach" && a.IsCurse && /OppCtrl|YouDontCtrl/.test(a.ValidTgts ?? "")) { m.curseEquip = c.mana; continue; }
-      if (a.$api === "Regenerate" && !a.ValidTgts) { (m.regen ??= []).push({ cost: c.mana }); continue; }
+      if (a.$api === "Regenerate" && !a.ValidTgts) { (m.regen ??= []).push({ cost: c.mana, ...(/SubCounter<1\/P1P1>/.test(a.Cost ?? "") ? { counter: true } : {}) }); continue; }
+      // "{B}: ~ deals 1 damage to each creature and each player" (Pestilence); "{X}: ~ deals X damage to each creature
+      // and each player. Spend only black mana on X." (Crypt Rats). Player.damageAll.
+      if (a.$api === "DamageAll" && a.ValidCards === "Creature" && a.ValidPlayers === "Player" && !a.SubAbility) {
+        if (a.NumDmg === "X" && a.Cost === "X" && a.XColor === "Black") { m.damageAll = { perX: true }; continue; }
+        if (/^\d+$/.test(a.NumDmg ?? "") && !c.tap && !c.other && !c.sacSelf && costValue(c.mana) > 0) { m.damageAll = { cost: c.mana, n: Number(a.NumDmg) }; continue; }
+      }
+      // "Sacrifice a Rat" (Marrow-Gnawer): a creature of one type, as the script's AI hint confirms.
+      let sacType: string | undefined;
+      const st = /^Sac<1\/([A-Z][a-z]+)>$/.exec((a.Cost ?? "").split(" ").find((k) => k.startsWith("Sac<")) ?? "");
+      if (c.other && st && new RegExp(`SacCost\\$Creature\\.${st[1]}\\b`).test(face.svars.AIPreference ?? "") && forgeCost((a.Cost ?? "").split(" ").filter((k) => !k.startsWith("Sac<")).join(" ")).other === false) {
+        sacType = st[1];
+        c.other = false;
+        c.sacCreature = true;
+      }
       if (c.other) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
+      // "Creatures your opponents control attack this turn if able" (Bident of Thassa): used on an opponent's turn.
+      if (a.$api === "Effect" && !a.SubAbility && !a.Duration && !a.ValidTgts && !c.discard && !c.life && !c.sacSelf && !c.sacCreature) {
+        const st = (a.StaticAbilities ?? "").split(",").map((k) => params(face.svars[k] ?? ""));
+        if (st.length === 1 && st[0].Mode === "MustAttack" && st[0].ValidCreature === "Creature.OppCtrl" && !st[0].MustAttack) { m.forceAttack = c.mana; continue; }
+      }
       if ((a.$api === "Pump" || a.$api === "Animate") && !c.discard && !c.life) {
         const fx = chain(a, face).effects;
         const makesCreature = a.$api !== "Animate" || (!a.ValidTgts && (a.Power != null || /Creature/.test(a.Types ?? "")));
@@ -1160,10 +1389,16 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
         m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME|NICKNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, effects: r.effects, use: "interact" });
         continue;
       }
-      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare" || e.k === "impulse" || (e.k === "token" && !c.sacSelf && (!c.tap || !face.types.includes("Creature"))));
+      // "{1}, {T}: ~ deals 1 damage to any target" (Acorn Catapult): removal that costs no card, used when worth it.
+      if (!c.discard && !c.life && !c.sacSelf && !c.sacCreature && !c.sacTreasure && r.effects.length && r.effects.every((e) => e.k === "removal" && !e.all && !e.targets)) {
+        m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME|NICKNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: false, sacCreature: false, effects: r.effects, use: "interact" });
+        continue;
+      }
+      const tapsWell = (e: Effect) => e.k === "token" && ((m.power ?? 0) <= 1 || (typeof e.n === "string" && !!sacType));
+      const useful = r.effects.some((e) => e.k === "fetch" || e.k === "tutor" || e.k === "draw" || e.k === "mill" || e.k === "surveil" || e.k === "prepare" || e.k === "impulse" || (e.k === "token" && !c.sacSelf && (!c.tap || !face.types.includes("Creature") || tapsWell(e))));
       // A cost of tapping other creatures (Harmonized Trio) isn't simulated: leave those abilities out.
       if (/tapXType/.test(a.Cost ?? "")) { m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~")); continue; }
-      if (useful && !r.hold) m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, ...(c.sacTreasure ? { sacTreasure: true } : {}), effects: r.effects });
+      if (useful && !r.hold) m.activated.push({ label: (a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"), cost: c.mana, tap: c.tap, sacSelf: c.sacSelf, sacCreature: c.sacCreature, ...(sacType ? { sacType } : {}), ...(c.sacTreasure ? { sacTreasure: true } : {}), effects: r.effects });
       else m.ignored.push((a.SpellDescription ?? a.$api ?? "").replace(/CARDNAME/g, "~"));
     }
   }
@@ -1433,6 +1668,9 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
     if (r.Event === "DamageDone" && r.ValidTarget === "Creature.EquippedBy") continue; // the Flail's downside, left out
     if (r.Event === "DamageDone" && /^Creature\.YouCtrl\+Other$/.test(r.ValidTarget ?? "") && r.PreventionEffect) { m.preventOthers = true; continue; }
     if (r.Event === "Moved" && /AlterAttribute.*Attributes\$ Prepared/.test(face.svars[r.ReplaceWith ?? ""] ?? "")) continue; // enters prepared (above)
+    // "If a creature an opponent controls would die, exile it instead" (Vren).
+    if (r.Event === "Moved" && r.Origin === "Battlefield" && r.Destination === "Graveyard" && /^Creature/.test(r.ValidCard ?? "") && !unreadTerms(r.ValidCard).length
+      && /^DB\$ ChangeZone\b.*Destination\$ Exile/.test(face.svars[r.ReplaceWith ?? ""] ?? "")) { m.diesToExile = r.ValidCard; continue; }
     m.ignored.push(desc);
   }
 
@@ -1449,23 +1687,52 @@ function forgeFace(script: string, base: Model, produced: Color[] = [], opts: { 
   if (!m.hold && base.hold && !theft) m.hold = base.hold;
   if (theft && m.hold === "needs an opponent's permanent to target") m.hold = null;
   if (!m.hold && m.types.includes("Instant") && !m.spell.length) m.hold = "reactive instant";
+  // "Until end of turn, target creature gains 'When this creature dies, return it to the battlefield'" (Undying Malice,
+  // Feign Death, Supernatural Stamina, Malakir Rebirth): kept for our creature, cast in response to what would kill it
+  // (Player.trySave). Supernatural Stamina's +2/+0 is left out.
+  const ret = m.spell.map((e) => (e.k === "forge" && e.api === "Animate" ? diesReturn(e.p, face) : null)).find(Boolean);
+  if (ret && m.types.includes("Instant")) {
+    m.spell = [ret, ...m.spell.filter((e) => e.k !== "forge")];
+    m.hold = "kept to save a creature of ours from dying";
+  }
+  // A permanent with Pestilence's ability is cast whatever the oracle reader thought; using it is Player.damageAll.
+  if (m.damageAll && !m.types.includes("Instant") && !m.types.includes("Sorcery")) m.hold = null;
+  if (face.triggers.some((t) => noCreaturesSac(t, face))) m.sacIfNoCreatures = true;
+  // Mirror of Life Trapping (Player.mirrorTrap).
+  const mirror = face.triggers.find((t) => mirrorTrigger(t, face));
+  if (mirror) { m.mirror = true; m.triggers = m.triggers?.filter((t) => !(t.mode === mirror.Mode && t.p.Execute === mirror.Execute)); }
+  // "If ~ is in your opening hand, you may begin the game with it on the battlefield" (Leyline of Anticipation).
+  if (kw.some((k) => /^MayEffectFromOpeningHand:(\w+)$/.test(k) && /^DB\$ ChangeZone \| Defined\$ Self \| Origin\$ Hand \| Destination\$ Battlefield/.test(face.svars[k.split(":")[1]] ?? ""))) {
+    m.leyline = true;
+    if (m.minor) { m.minor = m.minor.filter((k) => k !== "MayEffectFromOpeningHand"); if (!m.minor.length) m.minor = undefined; }
+  }
+  // Kaya's Ghostform: "when enchanted permanent dies or is put into exile, return that card to the battlefield".
+  const ghost = face.triggers.find((t) => attachedReturn(t, face));
+  if (ghost) {
+    m.returnsAttached = { exile: /Exile/.test(ghost.Destination ?? "") };
+    m.triggers = m.triggers?.filter((t) => !(t.mode === ghost.Mode && t.p.Execute === ghost.Execute));
+  }
   // Triggers and statics are run by the interpreter: list what it can't run, not what the slot readers didn't read.
   m.ignored = [...m.ignored.slice(0, gapsBefore), ...interpreterGaps(face, new Set(m.ignored.slice(gapsBefore, gapsStatics))), ...m.ignored.slice(gapsStatics)];
   // Copies of our own creatures are cast when there's one to copy (Player.castable).
   if (m.spell.some((e) => e.k === "copyCreature")) m.hold = null;
   if (m.curseEquip) m.hold = null;
   if (m.aura && m.generic) m.hold = null; // cast when there's something to put it on (Player.held)
+  // A permanent that only targets with its activated abilities (Maeve's goad, Acorn Catapult) is cast anyway: the
+  // abilities wait for something to target.
+  if (m.hold === "needs an opponent's permanent to target" && !m.types.includes("Instant") && !m.types.includes("Sorcery") && !m.aura && m.activated.some((a) => a.use === "interact") && !interactive(m)) m.hold = null;
   for (const es of [m.spell, ...m.activated.map((a) => a.effects), ...(m.loyaltyAbilities ?? []).map((a) => a.effects)]) {
     const un = unreadIn(es, face);
     if (un.length) m.ignored.push(`part of its effect (not read: ${[...new Set(un)].join(", ")})`);
   }
-  if (m.hold && !interactive(m)) m.ignored = [];
   if (face.abilities.some((a) => a.$api === "ManaReflected")) m.notes!.push("its mana is any colour (it really depends on what lands are around)");
   return finishForge(m);
 }
 
 function finishForge(m: Model): Model {
-  m.ignored = [...new Set(m.ignored.filter((l) => l && l.length > 2))];
+  // An effect without text is only known by its script name ("RepeatEach"): say so in words, unless the rest does.
+  const worded = m.ignored.filter((l) => l && l.length > 2 && !/^[A-Z][A-Za-z]+$/.test(l));
+  m.ignored = [...new Set(worded.length || !m.ignored.some((l) => l && l.length > 2) ? worded : ["part of its effect"])];
   if (m.role !== "land") {
     const all = [...m.etb, ...m.spell, ...m.landfall, ...m.attack, ...m.attackYou, ...m.combatDamage, ...m.damageYou, ...(m.equippedAttack ?? [])];
     const ramp = !!m.mana || m.extraLands > 0 || m.landsUntapped || m.reducers.length > 0 ||

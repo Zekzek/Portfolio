@@ -37,7 +37,13 @@ export type Effect =
   | { k: "treasure"; n: Amount; tapped?: boolean }
   | { k: "gold"; n: Amount }
   | { k: "mana"; n: Amount } // add mana of any colour (floating)
-  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean; kw?: string[]; each?: boolean; cantBlock?: boolean; allTypes?: boolean; to?: "player" | "attacker"; name?: string; sacEnd?: boolean; allAttack?: boolean } // each: every player gets them (Koloth); allTypes: changeling
+  | { k: "token"; n: Amount; power: number; toughness: number; type: string; tapped?: boolean; attacking?: boolean; kw?: string[]; each?: boolean; cantBlock?: boolean; allTypes?: boolean; to?: "player" | "attacker" | "opponent"; name?: string; sacEnd?: boolean; allAttack?: boolean; pt?: Amount; statics?: GenStatic[] } // each: every player gets them (Koloth); allTypes: changeling
+  | { k: "diesReturn"; tapped: boolean; counter: boolean; treasure?: boolean } // our creature gains "when this dies, return it" until end of turn (Undying Malice); treasure: and we create a Treasure (Fake Your Own Death)
+  // "Any opponent may sacrifice a creature. If a player does, tap ~ and [then]" (Clackbridge Troll).
+  | { k: "oppMaySac"; then: Effect[] }
+  // "Starting with you, each player may pay any amount of life, until no one pays; each creates a token for each
+  // life paid" (Plague of Vermin).
+  | { k: "lifeAuction"; token: { power: number; toughness: number; type: string } }
   | { k: "landFromHand" }
   | { k: "bounceLand" }
   | { k: "mill"; n: number }
@@ -60,16 +66,19 @@ export type Effect =
   | { k: "rock"; n: Amount; name: string; out: Color[][] } // a mana rock token that stays (Heartwood: {T}: add R or G)
   // Interaction, used only at a table (a goldfish game holds these cards): one target permanent (or player, for
   // damage to "any target"), every creature, a spell on the stack, or each opponent's life.
-  | { k: "removal"; how: "destroy" | "exile" | "bounce" | "damage"; n?: Amount; target: TargetSpec; token?: { power: number; toughness: number; type: string }; lifeForPower?: boolean; until?: boolean; noRegen?: boolean; all?: boolean } // until: exiled until the source leaves; all: overloaded
-  | { k: "wipe"; how: "destroy" | "shrink" | "damage" | "bounce"; n?: Amount; types: string[]; noRegen?: boolean } // shrink: -X/-X, X chosen (Toxic Deluge)
-  | { k: "counter"; what: "any" | "noncreature" | "creature"; unless?: number }
+  | { k: "removal"; how: "destroy" | "exile" | "bounce" | "damage"; n?: Amount; target: TargetSpec; token?: { power: number; toughness: number; type: string; kw?: string[] }; lifeForPower?: boolean; until?: boolean; noRegen?: boolean; all?: boolean; back?: "now" | "end"; counter?: boolean; targets?: "X" | "any"; pair?: number } // until: exiled until the source leaves; all: overloaded; back: returned to the battlefield under its owner's control now (Planar Incision, with a +1/+1 counter) or at the next end step (Hide on the Ceiling); targets: X of them, or any number (Hour of Need: one, plus one more for each strive paid); pair: two of one player's creatures, the other gets this many +1/+1 counters (Cannibalize)
+  | { k: "wipe"; how: "destroy" | "shrink" | "damage" | "bounce" | "exile"; n?: Amount; types: string[]; noRegen?: boolean; parity?: true | "odd" | "even"; exceptType?: true | string; players?: boolean; deathtouch?: boolean } // shrink: -X/-X, X chosen (Toxic Deluge); parity: only mana values odd or even, chosen (Extinction Event); exceptType: all but a creature type, chosen (Kindred Dominance); players: each player is dealt the damage too
+  // types: only spells of these types (Strix Serenade); gift: a token its controller creates; treasures: we create
+  // Treasures equal to its mana value (Spell Swindle).
+  | { k: "counter"; what: "any" | "noncreature" | "creature"; unless?: number; types?: string[]; gift?: { power: number; toughness: number; type: string; kw?: string[] }; treasures?: boolean }
   | { k: "drain"; n: Amount; target?: boolean } // each opponent (or one target player) loses n life
   | { k: "counters"; n: Amount; who: "self" | "all" | "best"; loyalty?: boolean; type?: string } // +1/+1 (or loyalty) counters on it, or on each of our creatures
   | { k: "pump"; n: number | "double"; who: "self" | "best"; toughness?: number } // +N/+0 (or double power) until end of turn
   | { k: "regrow"; types: string[]; dest: "hand" | "battlefield"; fromHand?: boolean; maxMv?: "lands"; counters?: number } // a card of ours back from the graveyard
   | { k: "if"; count: string; cmp: string; then: Effect[] } // only if a count compares ("Count$Valid Land.YouCtrl", "GE5")
   | { k: "tuck" } // the card that triggered this goes to the bottom of its owner's library (Zask)
-  | { k: "sacrifice"; what: string } // sacrifice one of our permanents of this type (the least valuable)
+  | { k: "sacrifice"; what: string; cost?: boolean } // sacrifice one of our permanents of this type, or of these types ("Artifact,Creature"): the least valuable; cost: the spell's extra cost (Deadly Dispute), so it needs one
+  | { k: "edict"; target?: boolean; exile?: boolean; greatest?: boolean; graveyard?: boolean } // each opponent (or one, targeted) sacrifices a creature of their choice, or exiles one (of the greatest mana value), and their graveyard
   | { k: "fog" } // prevent all combat damage this turn
   | { k: "discover"; n: number } // exile until a nonland card with mana value n or less; cast it free
   | { k: "extraTurn" } // take an extra turn after this one
@@ -165,6 +174,7 @@ export interface Activated {
   sacSelf: boolean;
   effects: Effect[];
   sacCreature?: boolean; // costs sacrificing a creature (Perilous Forays)
+  sacType?: string; // the creature it sacrifices is of this type (Marrow-Gnawer: a Rat)
   sacTreasure?: boolean; // costs sacrificing a Treasure (Professional Face-Breaker)
   level?: number; // a Class level this unlocks
   use?: "combat" | "main" | "interact"; // a pump to use in combat (Zask's deathtouch), an Animate before combat (Firdoch Core),
@@ -180,7 +190,7 @@ export interface Reducer {
 }
 
 /** Another way to cast a card (or, for unearth, to use it). `extra`: paid on top of its cost, not instead of it. */
-export type Way = "offspring" | "kicker" | "strive" | "overload" | "evoke" | "warp" | "flashback" | "unearth" | "disturb";
+export type Way = "offspring" | "kicker" | "strive" | "overload" | "evoke" | "warp" | "flashback" | "unearth" | "disturb" | "retrace";
 export interface OtherCost { way: Way; cost: Cost; extra?: boolean }
 
 export interface Model {
@@ -200,6 +210,16 @@ export interface Model {
   ninjutsu?: Cost;
   reconfigure?: Cost; // an Equipment that's a creature while it isn't attached
   ward?: { mana?: Cost; life?: number };
+  dredge?: number;
+  returnsAttached?: { exile: boolean }; // an Aura: the creature it's on comes back when it dies (or is exiled) (Kaya's Ghostform)
+  damageAll?: { cost?: Cost; n?: number; perX?: boolean }; // "{B}: 1 damage to each creature and each player" (Pestilence), or {X} in black mana for X (Crypt Rats)
+  sacIfNoCreatures?: boolean; // sacrificed at an end step when no creatures are on the battlefield (Pestilence)
+  forceAttack?: Cost; // "{1}{U},{T}: creatures your opponents control attack this turn if able" (Bident of Thassa): Player.forceAttackOn
+  mirror?: boolean; // "whenever a creature enters, if it was cast, exile it, then return the others exiled with ~" (Mirror of Life Trapping)
+  leyline?: boolean; // begins the game on the battlefield from the opening hand (Leyline of Anticipation)
+  diesToExile?: string; // a creature matching this that would die is exiled instead (Vren: "Creature.OppCtrl")
+  recover?: Cost;
+  etbCounters?: { n: string; svars: Record<string, string> }; // enters with this many +1/+1 counters (Golgari Grave-Troll)
   etbXPower?: boolean; // enters with X +1/+0 counters (Lightning Serpent)
   minor?: string[]; // keywords that aren't simulated (ninjutsu, rebound): listed, but the card can still be rated
   aura?: "creature" | "player"; // an Aura, and what it enchants
@@ -312,7 +332,7 @@ export interface Model {
   doubleDamage?: boolean; // Equipment: the equipped creature deals double combat damage (Inquisitor's Flail)
   grantMana?: string[]; // our creatures of these types tap for one mana of any colour (Gemhide Sliver)
   grantEtb?: { affected: string; effects: Effect[] }[]; // our creatures of a type get "when this enters, ..." (Constricting Sliver)
-  regen?: { affected?: string; cost: Cost }[]; // "{B}: Regenerate" for itself, or for our creatures of a type (Sedge Sliver)
+  regen?: { affected?: string; cost: Cost; counter?: boolean }[]; // counter: also removes a +1/+1 counter; "{B}: Regenerate" for itself, or for our creatures of a type (Sedge Sliver)
   goad?: { affected: string; oppOnly?: boolean; powerBelow?: boolean }; // creatures it goads (Koloth: Tribbles; Baeloth: opponents' smaller ones)
   exert?: Effect[]; // may be exerted as it attacks, for this (Combat Celebrant)
   noRepeatTarget?: boolean; // can't attack a player it already attacked this turn (Port Razer)
@@ -337,7 +357,7 @@ export function combatKeywords(kws: string[]): string[] {
 /** Effects that only do something to other players (removal, wipes, counters, drains). */
 export function interactive(m: Model): boolean {
   const all = [...m.spell, ...m.etb];
-  return all.some((e) => (e.k === "modes" && e.modes.some((x) => interactive({ ...m, spell: x, etb: [] }))) || e.k === "removal" || e.k === "wipe" || e.k === "counter" || e.k === "drain" || e.k === "faceDamage" || (e.k === "forge" && ["Fight", "Tap", "TapAll", "Goad", "Reanimate"].includes(e.api)));
+  return all.some((e) => (e.k === "modes" && e.modes.some((x) => interactive({ ...m, spell: x, etb: [] }))) || e.k === "removal" || (e.k === "edict" && !!e.target) || e.k === "wipe" || e.k === "counter" || e.k === "drain" || e.k === "faceDamage" || (e.k === "forge" && ["Fight", "Tap", "TapAll", "Goad", "Reanimate"].includes(e.api)));
 }
 
 const NUM: Record<string, number> = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };

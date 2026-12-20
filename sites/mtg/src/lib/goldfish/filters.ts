@@ -49,7 +49,7 @@ export const PLAYED_KEYWORDS = new Set([
   "ETBReplacement", "Choose a Background", "Partner", "Companion", "Delve",
   "Battle cry", "Exalted", "Prowess", "Flanking", "Bushido", "Provoke", "Fear", "Ward", "Flash",
   "Offspring", "Kicker", "Strive", "Overload", "Evoke", "Warp", "Flashback", "Unearth", "Disturb", "Rebound", "Convoke", "Improvise",
-  "Cycling", "Ninjutsu", "Reconfigure",
+  "Cycling", "Ninjutsu", "Reconfigure", "Dredge", "Retrace", "Recover",
 ]);
 export const playsKeyword = (line: string) => PLAYED_KEYWORDS.has(line.split(":")[0]!.trim())
   || /^(A deck can have|etbCounter:P1P0:X$|Protection(:| from )|Prevent all combat damage that would be dealt to and dealt by)/.test(line);
@@ -72,5 +72,8 @@ export function readsAmount(expr: string | undefined): boolean {
   if (!mods.every((m) => /^((Minus|Plus|Times)\.\d+|Twice|HalfUp|HalfDown)$/.test(m))) return false;
   const counted = /^Count\$Valid(?:Graveyard|Hand)? (.+)$/.exec(e!);
   if (counted) return !unreadTerms(counted[1]).length;
+  // What left the battlefield for a zone this turn (Vren: "Count$ThisTurnEntered_Exile_from_Battlefield_Creature.OppCtrl").
+  const moved = /^Count\$ThisTurnEntered_(Exile|Graveyard|Hand)_from_Battlefield_(.+)$/.exec(e!);
+  if (moved) return !unreadTerms(moved[2]).length;
   return /^(-?\d+|Count\$(CardPower|CardToughness|YourLifeTotal|CardsInYourHand|AttackersDeclared|CardCounters\.\w+)|Count\$(Blessing|Kicked)\.\d+\.\d+|Number\$-?\d+|PlayerCountOpponents\$(LowestLifeTotal|Amount)|PlayerCountPropertyYou\$OpponentsAttackedThisTurn)$/.test(e!);
 }

@@ -844,3 +844,930 @@ describe("reports", () => {
     expect(stuckCards([game] as any)).toEqual([{ label: "Impetus (nothing to put it on)", n: 1 }, { label: "Bear (couldn't afford {1}{G})", n: 1 }]);
   });
 });
+
+describe("board wipes", () => {
+  const wrath = () => read("Wrath", "Sorcery", ["A:SP$ DestroyAll | ValidCards$ Creature"]);
+  const deluge = () => read("Toxic Deluge", "Sorcery", ["A:SP$ PumpAll | Cost$ 2 B PayLife<X> | ValidCards$ Creature | NumAtt$ -X | NumDef$ -X", "SVar:X:Count$xPaid"]);
+  const value = (p: any, card = wrath()) => p.wipeValue(card.m.spell[0]);
+
+  it("counts our share of what the opponents lose, and all of what we lose", () => {
+    const x = tok(a, "Bear", 4, 4), worth = a.permValue(x) * me.ownerWeight(a);
+    expect(value(me)).toBeCloseTo(worth / 3);
+    for (const q of [b, c]) { q.life = 0; q.alive = false; }
+    expect(value(me)).toBeCloseTo(a.permValue(x) * me.ownerWeight(a)); // one opponent left: all of it
+    const mine = tok(me, "Bear", 4, 4);
+    expect(value(me)).toBeCloseTo(a.permValue(x) * me.ownerWeight(a) - 1.3 * me.permValue(mine));
+  });
+
+  it("isn't cast for early small creatures spread over the table, but is for a real threat", () => {
+    for (const q of [a, b, c]) { tok(q, "Elf", 1, 1); tok(q, "Bear", 2, 2); }
+    expect(me.interactionScore(wrath().m)).toBeLessThan(0);
+    for (let i = 0; i < 4; i++) tok(a, "Wurm", 6, 6);
+    expect(me.interactionScore(wrath().m)).toBeGreaterThan(0);
+  });
+
+  it("the bonus for facing lethal only counts if it saves us", () => {
+    const big = tok(a, "Wurm", 9, 9);
+    me.life = 8;
+    const saved = value(me);
+    me.life = 30;
+    expect(saved - value(me)).toBeCloseTo(10);
+    me.life = 8;
+    const safe = tok(b, "God", 9, 9);
+    safe.tempKw = ["Indestructible"];
+    expect(value(me)).toBeLessThan(saved); // B still kills us, so no bonus
+    expect([a.bf.includes(big), b.bf.includes(safe)]).toEqual([true, true]); // only weighed, not cast
+  });
+
+  it("life is worth more the less we have: smaller X, and not cast when it's too much", () => {
+    expect(me.lifeCost(3)).toBeCloseTo(36 / 37);
+    me.life = 13;
+    expect(me.lifeCost(3)).toBeCloseTo(3.6);
+    me.life = 40;
+    for (let i = 0; i < 6; i++) tok(a, "Wurm", 5, 5);
+    const e = deluge().m.spell[0];
+    expect(me.shrinkX(e)).toBe(5);
+    const rich = me.interactionScore(deluge().m);
+    me.life = 18;
+    a.creatures().forEach((x: any) => { x.sick = true; });
+    expect(me.lifeCost(5)).toBeGreaterThan(4);
+    expect(rich).toBeGreaterThan(0);
+  });
+
+  it("the fixed opponents keep the rules they had", () => {
+    const x = tok(a, "Bear", 4, 4);
+    me.fixed = true;
+    expect(value(me)).toBeCloseTo(a.permValue(x) * me.ownerWeight(a));
+    me.life = 13;
+    expect(me.lifeCost(3)).toBeCloseTo(0.9);
+  });
+});
+
+describe("graveyard keywords", () => {
+  const ZASK = ["S:Mode$ Continuous | Affected$ Land.YouOwn,Insect.YouOwn | MayPlay$ True | AffectedZone$ Graveyard | Description$ Play lands and Insects from the graveyard."];
+  const lib = (n: number) => { me.library = me.library.slice(0, n); };
+
+  it("dredge replaces a draw, when the graveyard is useful and the library can spare it", () => {
+    const imp = read("Stinkweed Imp", "1/2 Creature — Imp", ["K:Dredge:5"]);
+    expect([imp.m.dredge, imp.m.minor]).toEqual([5, undefined]);
+    me.graveyard = [imp];
+    lib(60);
+    me.draw(1);
+    expect([me.hand.includes(imp), me.library.length]).toEqual([false, 59]); // nothing to use a graveyard for
+    put(me, read("Zask", "5/5 Creature — Insect", ZASK));
+    me.hand = [];
+    const drawn = me.drawnThisTurn;
+    me.draw(1);
+    expect([me.hand, me.library.length, me.graveyard.length, me.drawnThisTurn - drawn]).toEqual([[imp], 54, 5, 0]); // not a draw
+    me.hand = [];
+    me.graveyard = [imp];
+    lib(24);
+    me.draw(2);
+    expect([me.hand.includes(imp), me.library.length, me.drawnThisTurn - drawn]).toEqual([false, 22, 2]);
+  });
+
+  it("retrace: cast from the graveyard by discarding a spare land, again and again", () => {
+    const worm = read("Worm Harvest", "Sorcery", ["K:Retrace", "A:SP$ Token | TokenAmount$ X | TokenScript$ bg_1_1_worm | TokenOwner$ You", "SVar:X:Count$ValidGraveyard Land.YouOwn"]);
+    const land = () => ({ uid: ++uid, name: "Mountain", m: model(cards.Mountain) });
+    expect([worm.m.ignored, worm.m.minor]).toEqual([[], undefined]);
+    me.graveyard = [worm, land()];
+    lands(me, 6);
+    const way = () => me.otherWays().find((x: any) => x.way === "retrace");
+    expect(way()).toBe(undefined); // no land to discard
+    me.hand = [land(), land()];
+    for (const want of [2, 3]) {
+      const card = way(), how = me.castable(card, false), before = me.bf.filter((x: any) => x.token).length;
+      me.cast(card, false, how.cost, 0, []);
+      // The discarded land counts: it's in the graveyard before the spell resolves.
+      expect(me.bf.filter((x: any) => x.token).length - before).toBe(want);
+      expect(me.graveyard.includes(worm)).toBe(true);
+    }
+    expect(me.hand.length).toBe(0);
+  });
+
+  it("an X/X token is as big as it says, and isn't made for nothing", () => {
+    const g = read("Formless Genesis", "Kindred Sorcery — Shapeshifter", ["K:Changeling", "A:SP$ Token | TokenScript$ c_x_x_shapeshifter_changeling_deathtouch | TokenPower$ X | TokenToughness$ X", "SVar:X:Count$ValidGraveyard Land.YouOwn"]);
+    expect(g.m.ignored).toEqual([]);
+    lands(me, 1);
+    expect(me.castable(g, false)).toBe(null);
+    me.graveyard = [1, 2, 3].map(() => ({ uid: ++uid, name: "Mountain", m: model(cards.Mountain) }));
+    expect(!!me.castable(g, false)).toBe(true);
+    me.resolve(g.m.spell, "Formless Genesis");
+    const x = me.bf.find((p: any) => p.token);
+    expect([me.powerOf(x), me.toughnessOf(x), me.kw(x, "Deathtouch"), me.typed(x.card.m, "Insect", { perm: x })]).toEqual([3, 3, true, true]);
+  });
+
+  it("recover: pay when our creature dies to get it back, or it's exiled", () => {
+    const g = read("Grim Harvest", "Instant", ["K:Recover:2", "A:SP$ ChangeZone | Origin$ Graveyard | Destination$ Hand | ValidTgts$ Creature.YouOwn"]);
+    me.graveyard = [g];
+    destroy(a, tok(a, "Bear", 1, 1)); // not ours
+    destroy(me, put(me, read("Rock", "Artifact", []))); // not a creature
+    expect(me.graveyard.includes(g)).toBe(true);
+    lands(me, 2);
+    destroy(me, tok(me, "Bear", 1, 1));
+    expect([me.hand, me.lands().every((l: any) => l.tapped)]).toEqual([[g], true]);
+    me.hand = [];
+    me.graveyard.push(g);
+    me.removePerm(tok(me, "Bear", 1, 1), "exile", "test", a, false); // exiled isn't dying
+    expect(me.graveyard.includes(g)).toBe(true);
+    destroy(me, tok(me, "Bear", 1, 1)); // nothing left to pay with
+    expect([me.hand, me.exile, me.graveyard.includes(g)]).toEqual([[], [g], false]);
+  });
+
+  it("Golgari Grave-Troll enters with its counters, and regenerating costs one", () => {
+    const bear = () => read("Bear", "2/2 Creature — Bear", []);
+    const troll = read("Golgari Grave-Troll", "0/0 Creature — Troll", ["K:etbCounter:P1P1:X:no Condition:x", "A:AB$ Regenerate | Cost$ 1 SubCounter<1/P1P1> | SpellDescription$ Regenerate.", "K:Dredge:6", "SVar:X:Count$ValidGraveyard Creature.YouCtrl"]);
+    expect([troll.m.ignored, troll.m.minor]).toEqual([[], undefined]);
+    me.graveyard = [bear(), bear(), read("Rock", "Artifact", [])];
+    const x = put(me, troll);
+    expect([me.powerOf(x), me.toughnessOf(x)]).toEqual([2, 2]);
+    lands(me, 2);
+    expect([me.tryRegen(x, "test"), me.powerOf(x), me.toughnessOf(x)]).toEqual([true, 1, 1]);
+    expect(me.tryRegen(x, "test")).toBe(false); // its last counter would kill it
+  });
+});
+
+describe("what's listed as missing", () => {
+  it("cards it never casts, and a Class's third level", () => {
+    const t1 = read("Teferi's Protection", "Instant", ["A:SP$ Effect | StaticAbilities$ S | SubAbility$ P | SpellDescription$ Your life total can't change.", "SVar:P:DB$ Pump | Defined$ You | KW$ Protection from everything", "SVar:S:Mode$ CantChangeLife | ValidPlayer$ You"], "Your life total can't change.");
+    expect(t1.m.ignored.length).toBeGreaterThan(0);
+    const cls = read("Druid Class", "Enchantment — Class", ["K:Class:2:2 G:AddStaticAbility$ S", "SVar:S:Mode$ Continuous | Affected$ You | AdjustLandPlays$ 1 | Description$ x", "K:Class:3:4 G:AddTrigger$ T", "SVar:T:Mode$ ClassLevelGained | TriggerDescription$ When this Class becomes level 3, a land becomes a creature."]);
+    expect(cls.m.ignored).toEqual(["Level 3: When this Class becomes level 3, a land becomes a creature."]);
+  });
+
+  it("a card in hand always has a reason", () => {
+    const aura = read("Impetus", "Enchantment — Aura", ["K:Enchant:Creature", "S:Mode$ Continuous | AffectedDefined$ Enchanted | Affected$ Creature | AddPower$ 2 | Goad$ True | Description$ x"]);
+    expect(me.heldWhy(aura)).toBe("nothing to put it on");
+  });
+});
+
+it("Treasures stop at 200 on a board, so ones that multiply each combat can't hang a game", () => {
+  me.treasure(5000, false, "The Reaver Cleaver");
+  me.treasure(1, false, "Strike It Rich");
+  expect(me.bf.filter((p: any) => p.token === "Treasure").length).toBe(200);
+  a.treasure(2, false, "Strike It Rich");
+  expect(a.bf.filter((p: any) => p.token === "Treasure").length).toBe(2);
+});
+
+// Vren, the Relentless (its Forge script, as cached).
+const VREN = ["K:Ward:2",
+  "R:Event$ Moved | ActiveZones$ Battlefield | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Creature.OppCtrl | ReplaceWith$ DBExile | Description$ If a creature an opponent controls would die, exile it instead.",
+  "SVar:DBExile:DB$ ChangeZone | Hidden$ True | Origin$ All | Destination$ Exile | Defined$ ReplacedCard",
+  "T:Mode$ Phase | Phase$ End of Turn | TriggerZones$ Battlefield | Execute$ TrigToken | TriggerDescription$ At the beginning of each end step, create X Rats.",
+  "SVar:TrigToken:DB$ Token | TokenAmount$ X | TokenScript$ b_1_1_rat_relentless | TokenOwner$ You",
+  "SVar:X:Count$ThisTurnEntered_Exile_from_Battlefield_Creature.OppCtrl"];
+const vren = () => { const v = read("Vren, the Relentless", "3/4 Legendary Creature — Rat Rogue", VREN); v.m = { ...v.m, mv: 4 }; return v; };
+const rats = (p: any) => p.bf.filter((x: any) => x.token && x.card.m.subtypes.includes("Rat"));
+/** The end step of p's turn, everyone's triggers included. */
+const endStep = (p: any) => { t.active = p; p.endOfTurn(); };
+
+describe("Vren, the Relentless", () => {
+  it("is read in full", () => {
+    expect(vren().m.ignored).toEqual([]);
+    expect(vren().m.diesToExile).toBe("Creature.OppCtrl");
+  });
+
+  it("an opponent's creature that would die is exiled instead, and its dies triggers don't happen", () => {
+    put(me, vren());
+    const bear = put(a, read("Bear", "2/2 Creature — Bear", []));
+    const artist = put(a, read("Artist", "0/1 Creature — Vampire", ["T:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Creature | Execute$ D | TriggerDescription$ Drain.", "SVar:D:DB$ LoseLife | Defined$ Player.Opponent | LifeAmount$ 1"]));
+    void artist;
+    destroy(a, bear);
+    expect([a.exile.map((c: any) => c.name), a.graveyard.length, me.life]).toEqual([["Bear"], 0, 40]);
+    // Sacrificed or killed by damage: the same.
+    const ox = put(a, read("Ox", "2/4 Creature — Ox", []));
+    a.sacrificePerm(ox, "test");
+    expect(a.exile.map((c: any) => c.name)).toEqual(["Bear", "Ox"]);
+    // Ours die as usual.
+    const mine = put(me, read("Mine", "1/1 Creature — Human", []));
+    destroy(me, mine);
+    expect(me.graveyard.map((c: any) => c.name)).toEqual(["Mine"]);
+  });
+
+  it("makes a Rat at each end step, anyone's, for each creature exiled from an opponent this turn, tokens included", () => {
+    put(me, vren());
+    destroy(a, put(a, read("Bear", "2/2 Creature — Bear", [])));
+    a.removePerm(tok(b, "Soldier", 1, 1), "exile", "Swords", me);
+    destroy(me, put(me, read("Mine", "1/1 Creature — Human", []))); // ours don't count
+    a.removePerm(put(c, read("Elf", "1/1 Creature — Elf", [])), "bounce", "Unsummon", me); // bounced isn't exiled
+    endStep(b);
+    expect(rats(me).length).toBe(2);
+    // Each gets +1/+1 for each other Rat we control, Vren included: 1 + (1 other token + Vren).
+    expect(rats(me).map((x: any) => [me.powerOf(x), me.toughnessOf(x)])).toEqual([[3, 3], [3, 3]]);
+  });
+
+  it("counts this turn only, and needs Vren on the battlefield as the end step begins", () => {
+    const v = put(me, vren());
+    destroy(a, put(a, read("Bear", "2/2 Creature — Bear", [])));
+    me.takeTurn(2); // a new turn: last turn's exiles are gone
+    const before = rats(me).length;
+    destroy(a, put(a, read("Bear", "2/2 Creature — Bear", [])));
+    me.removePerm(v, "bounce", "test", me, false);
+    endStep(a);
+    expect(rats(me).length).toBe(before);
+  });
+
+  it("a Rat's toughness counts the other Rats, against a damage wipe and in combat", () => {
+    put(me, vren());
+    for (let i = 0; i < 3; i++) destroy(a, put(a, read("Bear", "2/2 Creature — Bear", [])));
+    endStep(a);
+    expect(rats(me).map((x: any) => me.toughnessOf(x))).toEqual([4, 4, 4]); // 1 + 2 other tokens + Vren
+    a.wipe({ k: "wipe", how: "damage", n: 3, types: ["Creature"] }, "Anger of the Gods");
+    expect(rats(me).length).toBe(3);
+  });
+});
+
+const MALICE = ["A:SP$ Animate | ValidTgts$ Creature | Triggers$ DiesTrigger | SpellDescription$ Until end of turn, target creature gains \"When this creature dies, return it.\"",
+  "SVar:DiesTrigger:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Card.Self | Execute$ TrigChangeZone | TriggerDescription$ When this creature dies, return it.",
+  "SVar:TrigChangeZone:DB$ ChangeZone | Origin$ Graveyard | Destination$ Battlefield | Tapped$ True | Defined$ TriggeredNewCardLKICopy | WithCountersType$ P1P1"];
+const GHOSTFORM = ["K:Enchant:Creature.YouCtrl,Planeswalker.YouCtrl:creature or planeswalker you control",
+  "T:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard,Exile | ValidCard$ Card.AttachedBy | Execute$ TrigReturn | TriggerDescription$ When enchanted permanent dies or is put into exile, return that card to the battlefield under your control.",
+  "SVar:TrigReturn:DB$ ChangeZone | Defined$ TriggeredNewCardLKICopy | Destination$ Battlefield | GainControl$ True"];
+/** Undying Malice at its real cost, {B}. */
+const malice = () => { const c = read("Undying Malice", "Instant", MALICE); c.m = { ...c.m, cost: { generic: 0, pips: [["B"]], x: 0 }, mv: 1 }; return c; };
+const swamps = (p: any, n: number) => { for (let i = 0; i < n; i++) { const card = { uid: ++uid, name: "Swamp", m: model({ name: "Swamp", type_line: "Basic Land — Swamp", oracle_text: "({T}: Add {B}.)", produced_mana: ["B"], cmc: 0 } as Card) }; p.putLand(card, card.m.land, false); } };
+/** Vren on our battlefield as our commander. */
+const commanderVren = () => { const v = vren(); me.commanderTurn[v.name] = 1; return put(me, v); };
+const vrenNow = () => me.bf.find((x: any) => x.card.name === "Vren, the Relentless");
+const DAMNATION = { k: "wipe", how: "destroy", types: ["Creature"] };
+
+describe("saving a creature from dying", () => {
+  it("Undying Malice is read as a save, kept in hand until it's needed", () => {
+    const m = read("Undying Malice", "Instant", MALICE).m;
+    expect([m.spell, m.ignored, !!m.hold]).toEqual([[{ k: "diesReturn", tapped: true, counter: true }], [], true]);
+    const g = read("Kaya's Ghostform", "Enchantment — Aura", GHOSTFORM).m;
+    expect([g.returnsAttached, g.ignored]).toEqual([{ exile: true }, []]);
+  });
+
+  it("cast on Vren in response to a wipe: Vren comes back from the graveyard, not the command zone, and the wiped creatures still become Rats", () => {
+    const v = commanderVren();
+    me.hand.push(malice());
+    swamps(me, 1);
+    for (let i = 0; i < 3; i++) put(a, read("Bear", "2/2 Creature — Bear", []));
+    b.wipe(DAMNATION, "Damnation");
+    const back = vrenNow();
+    expect(back && back !== v).toBe(true);
+    expect([back.tapped, back.power, back.toughness, me.command.length, me.hand.length]).toEqual([true, 4, 5, 0, 0]);
+    expect([a.exile.length, a.graveyard.length]).toEqual([3, 0]); // all exiled, though Vren died with them
+    endStep(b);
+    expect(rats(me).length).toBe(3);
+  });
+
+  it("without a save, or mana for it, Vren goes to the command zone and the wipe's creatures just die", () => {
+    commanderVren();
+    me.hand.push(malice()); // no black mana
+    lands(me, 2);
+    put(a, read("Bear", "2/2 Creature — Bear", []));
+    b.wipe(DAMNATION, "Damnation");
+    expect([vrenNow(), me.command.map((c: any) => c.name), me.hand.length]).toEqual([undefined, ["Vren, the Relentless"], 1]);
+    endStep(b);
+    expect(rats(me).length).toBe(0);
+  });
+
+  it("isn't spent on a creature that doesn't matter", () => {
+    put(me, read("Mine", "1/1 Creature — Human", []));
+    me.hand.push(malice());
+    swamps(me, 1);
+    b.wipe(DAMNATION, "Damnation");
+    expect(me.hand.length).toBe(1);
+  });
+
+  it("is cast against targeted removal too, but not against exile", () => {
+    commanderVren();
+    me.hand.push(malice());
+    swamps(me, 1);
+    lands(a, 4); // for Vren's ward, twice
+    a.removal({ k: "removal", how: "exile", target: { types: ["Creature"] } }, "Swords to Plowshares");
+    expect([vrenNow(), me.hand.length, me.command.length]).toEqual([undefined, 1, 1]);
+    commanderVren();
+    me.command = [];
+    a.removal({ k: "removal", how: "destroy", target: { types: ["Creature"] } }, "Murder");
+    expect([!!vrenNow(), me.hand.length, me.command.length]).toEqual([true, 0, 0]);
+  });
+
+  it("Kaya's Ghostform brings its creature back when it dies or is exiled, under our control", () => {
+    const v = commanderVren();
+    const g = put(me, read("Kaya's Ghostform", "Enchantment — Aura", GHOSTFORM));
+    g.attachedTo = v.uid;
+    a.removePerm(v, "exile", "Swords to Plowshares", a);
+    const back = vrenNow();
+    expect([!!back, back?.tapped, me.command.length, me.bf.includes(g)]).toEqual([true, false, 0, false]);
+  });
+});
+
+/** A creature with a mana value. */
+const crit = (p: any, name: string, pw: number, tg: number, mv: number, type = "Bear") => { const c = read(name, `${pw}/${tg} Creature — ${type}`, []); c.m = { ...c.m, mv }; return put(p, c); };
+const EXTINCTION = ["A:SP$ ChooseEvenOdd | SubAbility$ DBExile | SpellDescription$ Choose odd or even. Exile each creature with mana value of the chosen quality.",
+  "SVar:DBExile:DB$ ChangeZoneAll | ChangeType$ Creature.cmcChosenEvenOdd | Origin$ Battlefield | Destination$ Exile"];
+const DOMINANCE = ["A:SP$ ChooseType | Defined$ You | Type$ Creature | SubAbility$ DBDestroyOther | SpellDescription$ Choose a creature type. Destroy all creatures that aren't of the chosen type.",
+  "SVar:DBDestroyOther:DB$ DestroyAll | ValidCards$ Creature.IsNotChosenType | Zone$ Battlefield"];
+
+describe("Vren's wipes", () => {
+  it("Extinction Event chooses the parity that spares Vren (4) and the Rats (0) when the opponents' creatures are odd", () => {
+    const m = read("Extinction Event", "Sorcery", EXTINCTION).m;
+    expect([m.spell, m.ignored]).toEqual([[{ k: "wipe", how: "exile", types: ["Creature"], parity: true }], []]);
+    commanderVren();
+    tok(me, "Rat", 1, 1);
+    crit(a, "Ox", 3, 3, 3); crit(a, "Elf", 1, 1, 1); crit(b, "Drake", 2, 2, 5); crit(b, "Giant", 6, 6, 6);
+    me.resolve(m.spell, "Extinction Event");
+    expect([!!vrenNow(), rats(me).length, a.creatures().length, b.creatures().map((p: any) => p.card.name)]).toEqual([true, 1, 0, ["Giant"]]);
+    endStep(me);
+    expect(rats(me).length).toBe(4);
+  });
+
+  it("Kindred Dominance names Rat with Vren out: everything else dies, which Vren exiles", () => {
+    const m = read("Kindred Dominance", "Sorcery", DOMINANCE).m;
+    expect(m.spell).toEqual([{ k: "wipe", how: "destroy", types: ["Creature"], exceptType: true }]);
+    commanderVren();
+    tok(me, "Rat", 1, 1);
+    crit(a, "Ox", 3, 3, 3); crit(b, "Squirrel", 1, 1, 1, "Squirrel");
+    me.resolve(m.spell, "Kindred Dominance");
+    expect([!!vrenNow(), rats(me).length, a.creatures().length, b.creatures().length, a.exile.length + b.exile.length]).toEqual([true, 1, 0, 0, 2]);
+  });
+
+  it("a wipe that kills Vren is worth much more with a save for it, and one that spares it more still", () => {
+    commanderVren();
+    for (const q of [a, b, c]) { crit(q, "Ox", 3, 3, 3); crit(q, "Elf", 1, 1, 1); }
+    const damnation = { ...read("Damnation", "Sorcery", ["A:SP$ DestroyAll | ValidCards$ Creature | SpellDescription$ Destroy all creatures."]).m };
+    const bare = me.interactionScore(damnation);
+    me.hand.push(malice());
+    swamps(me, 5);
+    const saved = me.interactionScore(damnation);
+    expect(saved).toBeGreaterThan(bare + 20);
+    expect(saved).toBeGreaterThan(0);
+  });
+
+  it("Toxic Deluge keeps X below Vren's toughness unless Vren can be saved", () => {
+    commanderVren();
+    for (const q of [a, b, c]) { crit(q, "Ox", 3, 3, 3); crit(q, "Wall", 0, 4, 2); crit(q, "Troll", 5, 5, 5); }
+    const deluge = { k: "wipe", how: "shrink", n: "X", types: ["Creature"] };
+    expect(me.shrinkX(deluge)).toBe(3);
+    me.hand.push(malice());
+    swamps(me, 5);
+    expect(me.shrinkX(deluge)).toBeGreaterThanOrEqual(5);
+  });
+
+  it("an instant removal spell is cast before an opponent's end step, so its Rat comes at that end step", () => {
+    commanderVren();
+    me.hand.push(read("Exile It", "Instant", ["A:SP$ ChangeZone | ValidTgts$ Creature | Origin$ Battlefield | Destination$ Exile | SpellDescription$ Exile target creature."]));
+    lands(me, 2);
+    crit(a, "Troll", 5, 5, 5);
+    endStep(a);
+    expect([me.hand.length, a.creatures().length, rats(me).length]).toEqual([0, 0, 1]);
+  });
+});
+
+const PESTILENCE = ["T:Mode$ Phase | Phase$ End of Turn | TriggerZones$ Battlefield | IsPresent$ Creature | PresentCompare$ EQ0 | Execute$ TrigSac | TriggerDescription$ At the beginning of the end step, if no creatures are on the battlefield, sacrifice CARDNAME.",
+  "SVar:TrigSac:DB$ Sacrifice",
+  "A:AB$ DamageAll | Cost$ B | NumDmg$ 1 | ValidCards$ Creature | ValidPlayers$ Player | SpellDescription$ CARDNAME deals 1 damage to each creature and each player."];
+const CRYPT_RATS = ["A:AB$ DamageAll | Cost$ X | XColor$ Black | NumDmg$ X | ValidCards$ Creature | ValidPlayers$ Player | SpellDescription$ CARDNAME deals X damage to each creature and each player.", "SVar:X:Count$xPaid"];
+
+describe("Pestilence and Crypt Rats", () => {
+  it("are read in full", () => {
+    const p = read("Pestilence", "Enchantment", PESTILENCE).m;
+    expect([p.damageAll, p.sacIfNoCreatures, p.ignored, p.hold ?? null]).toEqual([{ cost: { generic: 0, pips: [["B"]], x: 0 }, n: 1 }, true, [], null]);
+    expect(read("Crypt Rats", "1/1 Creature — Rat", CRYPT_RATS).m.damageAll).toEqual({ perX: true });
+  });
+
+  it("deal as much as kills the opponents' creatures while Vren (toughness 4) lives, and everyone takes it", () => {
+    commanderVren();
+    put(me, read("Pestilence", "Enchantment", PESTILENCE));
+    swamps(me, 6);
+    for (const q of [a, b, c]) { crit(q, "Ox", 3, 3, 3); crit(q, "Elf", 1, 1, 1); crit(q, "Troll", 5, 5, 5); }
+    expect(me.damageAll()).toBe(true);
+    expect([!!vrenNow(), me.life, a.life, a.creatures().map((p: any) => p.card.name)]).toEqual([true, 37, 37, ["Troll"]]);
+    endStep(a);
+    expect(rats(me).length).toBe(6);
+  });
+
+  it("go bigger when Vren can be saved, and Crypt Rats pays only in black", () => {
+    commanderVren();
+    put(me, read("Crypt Rats", "1/1 Creature — Rat", CRYPT_RATS));
+    me.hand.push(malice());
+    swamps(me, 7);
+    lands(me, 5); // red: no use to Crypt Rats
+    for (const q of [a, b, c]) { crit(q, "Ox", 3, 3, 3); crit(q, "Troll", 5, 5, 5); }
+    expect(me.damageAll()).toBe(true);
+    expect([a.creatures().length, me.life]).toEqual([0, 35]); // 5 damage with 6 of the 7 Swamps, one left for the save
+    expect([!!vrenNow(), me.hand.length]).toEqual([true, 0]);
+  });
+
+  it("Pestilence is sacrificed at an end step with no creatures anywhere", () => {
+    const p = put(me, read("Pestilence", "Enchantment", PESTILENCE));
+    endStep(a);
+    expect(me.bf.includes(p)).toBe(false);
+  });
+});
+
+it("Vren doesn't count an opponent's commander, which goes to the command zone instead of exile", () => {
+  put(me, vren());
+  const g = read("Glissa", "3/3 Legendary Creature — Phyrexian Zombie Elf", []);
+  a.commanderTurn[g.name] = 1;
+  destroy(a, put(a, g));
+  endStep(a);
+  expect([a.command.length, rats(me).length]).toEqual([1, 0]);
+});
+
+const GRAVE_PACT = ["T:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Creature.YouCtrl | TriggerZones$ Battlefield | Execute$ TrigSac | TriggerDescription$ Whenever a creature you control dies, each other player sacrifices a creature.",
+  "SVar:TrigSac:DB$ Sacrifice | Defined$ Player.Other | SacValid$ Creature"];
+const END_HUNT = ["A:SP$ ChooseCard | ValidTgts$ Opponent | Choices$ Creature.TargetedPlayerCtrl+cmcEQX,Planeswalker.TargetedPlayerCtrl+cmcEQX | Mandatory$ True | SubAbility$ DBExile | SpellDescription$ Target opponent exiles a creature or planeswalker they control with the greatest mana value.",
+  "SVar:DBExile:DB$ ChangeZone | Defined$ ChosenCard | Origin$ Battlefield | Destination$ Exile", "SVar:X:Count$Valid Creature.TargetedPlayerCtrl,Planeswalker.TargetedPlayerCtrl$GreatestCardManaCost"];
+const BETRAYAL = ["A:SP$ ChooseCard | ValidTgts$ Opponent | Mandatory$ True | Choices$ Creature.TargetedPlayerCtrl | SubAbility$ DBChangeZoneAll | SpellDescription$ Target opponent exiles a creature they control and their graveyard.",
+  "SVar:DBChangeZoneAll:DB$ ChangeZoneAll | Origin$ Battlefield,Graveyard | Destination$ Exile | DefinedPlayer$ Targeted | ChangeType$ Card.ChosenCard,Card.TargetedPlayerOwn+inZoneGraveyard"];
+const PLANAR = ["A:SP$ ChangeZone | ValidTgts$ Artifact,Creature | Origin$ Battlefield | Destination$ Exile | RememberTargets$ True | SubAbility$ DBReturn | SpellDescription$ Exile target artifact or creature, then return it.",
+  "SVar:DBReturn:DB$ ChangeZone | Defined$ Remembered | Origin$ Exile | Destination$ Battlefield | WithCountersType$ P1P1 | WithCountersAmount$ 1 | SubAbility$ DBCleanup", "SVar:DBCleanup:DB$ Cleanup | ClearRemembered$ True"];
+const HIDE = ["A:SP$ ChangeZone | ValidTgts$ Artifact,Creature | TargetMin$ X | TargetMax$ X | Origin$ Battlefield | Destination$ Exile | RememberChanged$ True | SubAbility$ DBDelTrig | SpellDescription$ Exile X targets. Return them at the beginning of the next end step.",
+  "SVar:DBDelTrig:DB$ DelayedTrigger | Mode$ Phase | Phase$ End of Turn | Execute$ TrigReturn | RememberObjects$ RememberedLKI | SubAbility$ DBCleanup",
+  "SVar:TrigReturn:DB$ ChangeZone | Origin$ Exile | Destination$ Battlefield | Defined$ DelayTriggerRememberedLKI", "SVar:DBCleanup:DB$ Cleanup | ClearRemembered$ True", "SVar:X:Count$xPaid"];
+const SWINE = ["A:SP$ ChangeZone | ValidTgts$ Creature | TargetMin$ X | TargetMax$ X | Origin$ Battlefield | Destination$ Exile | RememberLKI$ True | SubAbility$ DBToken | SpellDescription$ Exile X target creatures. Each controller creates a 2/2 Boar for each.",
+  "SVar:DBToken:DB$ RepeatEach | UseImprinted$ True | DefinedCards$ DirectRemembered | RepeatSubAbility$ TokenBoar | SubAbility$ DBCleanup", "SVar:TokenBoar:DB$ Token | TokenScript$ g_2_2_boar | TokenOwner$ ImprintedController",
+  "SVar:DBCleanup:DB$ Cleanup | ClearRemembered$ True", "SVar:X:Count$xPaid"];
+
+describe("the rest of Vren's removal", () => {
+  it("Grave Pact: when our creature dies, each other player sacrifices their least valuable creature, which Vren exiles", () => {
+    expect(read("Grave Pact", "Enchantment", GRAVE_PACT).m.ignored).toEqual([]);
+    put(me, vren());
+    put(me, read("Grave Pact", "Enchantment", GRAVE_PACT));
+    for (const q of [a, b, c]) { crit(q, "Troll", 5, 5, 5); crit(q, "Elf", 1, 1, 1); }
+    destroy(me, tok(me, "Rat", 1, 1)); // a token dies too
+    expect([a, b, c].map((q) => q.creatures().map((p: any) => p.card.name))).toEqual([["Troll"], ["Troll"], ["Troll"]]);
+    expect([a.exile.length, a.graveyard.length]).toEqual([1, 0]);
+    me.removePerm(tok(me, "Rat", 1, 1), "exile", "test", me, false); // exiled isn't dying
+    expect(a.creatures().length).toBe(1);
+  });
+
+  it("End of the Hunt takes the greatest mana value (the opponent picks among ties); Strategic Betrayal any creature and the graveyard", () => {
+    const hunt = read("End of the Hunt", "Sorcery", END_HUNT).m;
+    expect([hunt.spell, hunt.ignored]).toEqual([[{ k: "edict", target: true, exile: true, greatest: true }], []]);
+    crit(a, "Troll", 5, 5, 5); crit(a, "Ogre", 2, 2, 5); crit(a, "Dragon", 6, 6, 4); crit(b, "Elf", 1, 1, 1);
+    me.resolve(hunt.spell, "End of the Hunt");
+    expect(a.creatures().map((p: any) => p.card.name).sort()).toEqual(["Dragon", "Troll"]); // the weaker 5
+    const betrayal = read("Strategic Betrayal", "Sorcery", BETRAYAL).m;
+    expect([betrayal.spell, betrayal.ignored]).toEqual([[{ k: "edict", target: true, exile: true, graveyard: true }], []]);
+    b.graveyard.push(read("Old", "Sorcery", []));
+    me.resolve(betrayal.spell, "Strategic Betrayal");
+    expect([a.creatures().length + b.creatures().length]).toEqual([2]);
+  });
+
+  it("Planar Incision exiles and returns the creature now: a Rat for Vren, and the creature is back with a counter", () => {
+    put(me, vren());
+    const m = read("Planar Incision", "Instant", PLANAR).m;
+    expect([m.spell, m.ignored]).toEqual([[{ k: "removal", how: "exile", target: { types: ["Artifact", "Creature"] }, back: "now", counter: true }], []]);
+    crit(a, "Troll", 5, 5, 5);
+    me.resolve(m.spell, "Planar Incision");
+    const troll = a.creatures()[0];
+    expect([troll?.card.name, troll?.power, a.exile.length]).toEqual(["Troll", 6, 0]);
+    endStep(a);
+    expect(rats(me).length).toBe(1);
+  });
+
+  it("Hide on the Ceiling exiles X until the end step, which still counts them for Vren", () => {
+    put(me, vren());
+    const m = read("Hide on the Ceiling", "Instant", HIDE).m;
+    expect([m.spell, m.ignored]).toEqual([[{ k: "removal", how: "exile", target: { types: ["Artifact", "Creature"] }, back: "end", targets: "X" }], []]);
+    crit(a, "Troll", 5, 5, 5); crit(b, "Ox", 3, 3, 3); crit(c, "Elf", 1, 1, 1);
+    me.resolve(m.spell, "Hide on the Ceiling", 2);
+    expect(a.creatures().length + b.creatures().length + c.creatures().length).toBe(1);
+    endStep(a);
+    expect([rats(me).length, a.creatures().length + b.creatures().length + c.creatures().length]).toEqual([2, 3]);
+  });
+
+  it("Curse of the Swine exiles X and gives each controller a 2/2 Boar; X is no more than the targets", () => {
+    const m = read("Curse of the Swine", "Sorcery", SWINE).m;
+    expect(m.spell).toEqual([{ k: "removal", how: "exile", target: { types: ["Creature"] }, targets: "X", token: { power: 2, toughness: 2, type: "Boar" } }]);
+    crit(a, "Troll", 5, 5, 5); crit(b, "Ox", 3, 3, 3);
+    lands(me, 9);
+    const card = read("Curse of the Swine", "Sorcery", SWINE);
+    card.m = { ...card.m, cost: { generic: 0, pips: [], x: 1 } };
+    expect(me.castable(card, false).x).toBe(2);
+    me.resolve(m.spell, "Curse of the Swine", 2);
+    expect([a.creatures().map((p: any) => p.card.name), b.creatures().map((p: any) => p.card.name)]).toEqual([["Boar token"], ["Boar token"]]);
+  });
+
+  it("Eaten Alive and Bogslither's Embrace cost their extra mana", () => {
+    const eaten = read("Eaten Alive", "Sorcery", ["K:AlternateAdditionalCost:Sac<1/Creature>:3 B", "A:SP$ ChangeZone | ValidTgts$ Creature,Planeswalker | Origin$ Battlefield | Destination$ Exile | SpellDescription$ Exile target creature or planeswalker."]).m;
+    expect([eaten.cost, eaten.minor ?? []]).toEqual([{ generic: 4, pips: [["B"]], x: 0 }, []]); // {1} here (the test's cost) + {3}{B}
+  });
+});
+
+const MIRROR = ["T:Mode$ ChangesZone | Origin$ Any | Destination$ Battlefield | ValidCard$ Creature.wasCast | Execute$ TrigExile | TriggerZones$ Battlefield | TriggerDescription$ Whenever a creature enters, if it was cast, exile it, then return all other permanent cards exiled with CARDNAME.",
+  "SVar:TrigExile:DB$ ChangeZone | Origin$ Battlefield | Destination$ Exile | Defined$ TriggeredCardLKICopy | Imprint$ True | SubAbility$ TrigReturn",
+  "SVar:TrigReturn:DB$ ChangeZoneAll | Origin$ Exile | Destination$ Battlefield | ChangeType$ Permanent.ExiledWithSource+!IsImprinted | SubAbility$ DBCleanup",
+  "T:Mode$ ChangesZone | Origin$ Battlefield | ValidCard$ Card.Self | Destination$ Any | Execute$ DBCleanup | Static$ True", "SVar:DBCleanup:DB$ Cleanup | ClearImprinted$ True"];
+/** p casts a creature spell (it enters from the stack). */
+const castCreature = (p: any, name: string, pw: number, tg: number) => { const card = read(name, `${pw}/${tg} Creature — Beast`, []); p.castingFrom = "Hand"; p.enter(card); return card; };
+
+describe("Mirror of Life Trapping and Leyline of Anticipation", () => {
+  it("Mirror exiles each creature cast, anyone's, and returns the one it held: a Rat each time with Vren", () => {
+    const mm = read("Mirror of Life Trapping", "Artifact", MIRROR).m;
+    expect([mm.mirror, mm.ignored, (mm.triggers ?? []).filter((x: any) => x.effects.length)]).toEqual([true, [], []]); // only Forge's clean-up is left
+    put(me, vren());
+    put(me, read("Mirror of Life Trapping", "Artifact", MIRROR));
+    castCreature(a, "Troll", 5, 5);
+    expect([a.creatures().length, a.exile.map((c: any) => c.name)]).toEqual([0, ["Troll"]]);
+    castCreature(b, "Ox", 3, 3);
+    expect([a.creatures().map((p: any) => p.card.name), b.creatures().length]).toEqual([["Troll"], 0]); // back, not cast: it stays
+    endStep(b);
+    expect(rats(me).length).toBe(2);
+  });
+
+  it("our creature spells wait while a Mirror is out, and our Mirror waits for our commander", () => {
+    lands(me, 6);
+    const mirror = read("Mirror of Life Trapping", "Artifact", MIRROR);
+    me.commanderTurn["Vren, the Relentless"] = null;
+    expect(me.castable(mirror, false)).toBe(null);
+    put(me, Object.assign(vren(), {})); me.commanderTurn["Vren, the Relentless"] = 1;
+    expect(me.castable(mirror, false)).not.toBe(null);
+    put(me, mirror);
+    expect(me.castable(read("Bear", "2/2 Creature — Bear", []), false)).toBe(null);
+  });
+
+  it("Leyline of Anticipation begins the game on the battlefield from the opening hand", () => {
+    const ley = read("Leyline of Anticipation", "Enchantment", ["K:MayEffectFromOpeningHand:FromHand", "SVar:FromHand:DB$ ChangeZone | Defined$ Self | Origin$ Hand | Destination$ Battlefield | SpellDescription$ Begin with it.", "S:Mode$ CastWithFlash | ValidCard$ Card | ValidSA$ Spell | Caster$ You | Description$ You may cast spells as though they had flash."]);
+    expect([ley.m.leyline, ley.m.ignored, ley.m.minor]).toEqual([true, [], undefined]);
+    me.library.unshift(ley);
+    me.mulligan = () => ({ mulligans: 0, opening: [], bottomed: [], why: [] });
+    me.hand = me.library.splice(0, 7);
+    me.setup();
+    expect([me.bf.some((p: any) => p.card === ley), me.hand.includes(ley)]).toEqual([true, false]);
+    expect(me.hasFlash(read("Sorcery", "Sorcery", []))).toBe(true);
+  });
+});
+
+it("Curse of the Swine chooses its targets before any Boar exists", () => {
+  crit(a, "Troll", 5, 5, 5); crit(b, "Ox", 3, 3, 3);
+  me.resolve(read("Curse of the Swine", "Sorcery", SWINE).m.spell, "Curse of the Swine", 4);
+  expect([a.creatures().map((p: any) => p.card.name), b.creatures().map((p: any) => p.card.name)]).toEqual([["Boar token"], ["Boar token"]]);
+});
+
+it("protective Equipment goes on our commander, moving to it when it arrives", () => {
+  const boots = put(me, read("Swiftfoot Boots", "Artifact — Equipment", ["K:Equip:1", "S:Mode$ Continuous | AffectedDefined$ Equipped | Affected$ Creature | AddKeyword$ Haste & Hexproof | Description$ Equipped creature has hexproof and haste."]));
+  lands(me, 3);
+  const rat = tok(me, "Rat", 3, 3);
+  expect(me.equip()).toBe(true);
+  expect(boots.attachedTo).toBe(rat.uid);
+  const v = commanderVren();
+  expect(me.equip()).toBe(true);
+  expect(boots.attachedTo).toBe(v.uid);
+  expect(me.equip()).toBe(false); // stays
+});
+
+it("Cannibalize exiles one of two creatures a player controls, and the other gets two +1/+1 counters", () => {
+  const m = read("Cannibalize", "Sorcery", ["A:SP$ TargetOnly | ValidTgts$ Creature | TargetMin$ 2 | TargetMax$ 2 | TargetUnique$ True | TargetsWithSameController$ True | SubAbility$ DBChoose | IsCurse$ True | SpellDescription$ Choose two.",
+    "SVar:DBChoose:DB$ ChooseCard | DefinedCards$ Targeted | Mandatory$ True | Amount$ 1 | SubAbility$ ExileChosen", "SVar:ExileChosen:DB$ ChangeZone | Defined$ ChosenCard | Origin$ Battlefield | Destination$ Exile | SubAbility$ DBPutCounter",
+    "SVar:DBPutCounter:DB$ PutCounter | Defined$ Targeted.!ChosenCard | CounterType$ P1P1 | CounterNum$ 2"]).m;
+  expect(m.ignored).toEqual([]);
+  crit(a, "Dragon", 6, 6, 6); // alone: can't be one of the two
+  crit(b, "Troll", 5, 5, 5); const elf = crit(b, "Elf", 1, 1, 1);
+  me.resolve(m.spell, "Cannibalize");
+  expect([a.creatures().length, b.creatures().map((p: any) => p.card.name), elf.power]).toEqual([1, ["Elf"], 3]);
+});
+
+const GNAWER = ["S:Mode$ Continuous | Affected$ Rat | AddKeyword$ Fear | Description$ All Rats have fear.",
+  "A:AB$ Token | Cost$ T Sac<1/Rat> | TokenAmount$ X | TokenScript$ b_1_1_rat | TokenOwner$ You | SpellDescription$ Create X 1/1 black Rat creature tokens, where X is the number of Rats you control.",
+  "SVar:X:Count$Valid Rat.YouCtrl", "SVar:AIPreference:SacCost$Creature.Rat+token,Creature.Rat+cmcLE3"];
+
+describe("Rat makers", () => {
+  it("Marrow-Gnawer sacrifices a Rat token for one per Rat left, and only when that's a gain", () => {
+    const g = read("Marrow-Gnawer", "2/3 Legendary Creature — Rat Rogue", GNAWER);
+    expect(g.m.ignored).toEqual([]);
+    const gp = put(me, g); gp.sick = false;
+    tok(me, "Rat", 1, 1); // Gnawer + 1 Rat: sacrificing it makes 1: no gain
+    expect(me.activate(true)).toBe(false);
+    tok(me, "Rat", 1, 1); tok(me, "Rat", 1, 1); // 4 Rats: sacrifice one, 3 left, make 3
+    expect(me.activate(true)).toBe(true);
+    expect([me.creatures().filter((p: any) => me.typed(p.card.m, "Rat", { perm: p })).length, gp.tapped]).toEqual([6, true]);
+  });
+
+  it("Piper of the Swarm taps for a Rat: a 1/3 does more that way than attacking", () => {
+    const piper = read("Piper of the Swarm", "1/3 Creature — Human Warlock", ["A:AB$ Token | Cost$ 1 B T | TokenScript$ b_1_1_rat | TokenOwner$ You | SpellDescription$ Create a 1/1 black Rat creature token."]);
+    expect(piper.m.activated.map((a: any) => a.effects[0].k)).toEqual(["token"]);
+    const bear = read("Bear Cub", "2/2 Creature — Bear", ["A:AB$ Token | Cost$ 1 B T | TokenScript$ b_1_1_rat | TokenOwner$ You | SpellDescription$ Create a 1/1 black Rat creature token."]);
+    expect(bear.m.activated).toEqual([]); // a 2-power creature attacks instead
+  });
+});
+
+const SLY = ["A:AB$ Effect | Cost$ U T | ValidTgts$ Creature.OppCtrl | TgtPrompt$ Select target creature an opponent controls | RememberObjects$ Targeted | ExileOnMoved$ Battlefield | StaticAbilities$ Unblockable | Duration$ UntilYourNextTurn | SubAbility$ DBGoad | SpellDescription$ Target creature can't be blocked this turn.",
+  "SVar:Unblockable:Mode$ CantBlockBy | ValidAttacker$ Card.IsRemembered | Description$ This creature can't be blocked until your next turn.",
+  "SVar:DBGoad:DB$ Goad | Defined$ Targeted | SpellDescription$ Goad that creature."];
+const BIDENT = ["T:Mode$ DamageDone | ValidSource$ Creature.YouCtrl | ValidTarget$ Player | CombatDamage$ True | OptionalDecider$ You | TriggerZones$ Battlefield | Execute$ TrigDraw | TriggerDescription$ Draw.", "SVar:TrigDraw:DB$ Draw",
+  "A:AB$ Effect | Cost$ 1 U T | StaticAbilities$ MustAttack | SpellDescription$ Creatures your opponents control attack this turn if able.",
+  "SVar:MustAttack:Mode$ MustAttack | ValidCreature$ Creature.OppCtrl | Description$ Creatures your opponents control attack this turn if able."];
+const islands = (p: any, n: number) => { for (let i = 0; i < n; i++) { const card = { uid: ++uid, name: "Island", m: model({ name: "Island", type_line: "Basic Land — Island", oracle_text: "({T}: Add {U}.)", produced_mana: ["U"], cmc: 0 } as Card) }; p.putLand(card, card.m.land, false); } };
+
+describe("goad and forced attacks (Vren)", () => {
+  it("Sly Instigator goads an opponent's creature, which can't be blocked until our next turn", () => {
+    const sly = put(me, read("Sly Instigator", "2/4 Creature — Human Wizard", SLY)); sly.sick = false;
+    expect([sly.card.m.ignored, sly.card.m.activated.length]).toEqual([[], 1]);
+    const troll = crit(a, "Troll", 5, 5, 5);
+    me.resolve(sly.card.m.activated[0].effects, "Sly Instigator", 0, sly);
+    expect([a.goaders(troll), troll.unblockableBy]).toEqual([[me], me]);
+    expect(me.events.goaded).toBe(1);
+    // It attacks someone else, and their wall can't stop it.
+    const wall = crit(b, "Wall", 0, 0, 8); wall.card.m.canAttack = false;
+    c.life = 100; me.life = 100; // b is the one to hit
+    const hits = attacks(a);
+    expect([hits.length, hits[0]?.at === me, b.life, me.events.forcedAttacks]).toEqual([1, false, 35, 1]);
+    // Both end as our next turn begins.
+    me.takeTurn(2);
+    expect([a.goaders(troll), troll.unblockableBy]).toEqual([[], undefined]);
+  });
+
+  it("Sly Instigator is used with spare mana on the biggest creature it can goad", () => {
+    const sly = put(me, read("Sly Instigator", "2/4 Creature — Human Wizard", SLY)); sly.sick = false;
+    islands(me, 1);
+    crit(a, "Elf", 1, 1, 1); const wurm = crit(b, "Wurm", 6, 8, 8); crit(c, "Ox", 3, 3, 3);
+    me.activate(true);
+    expect([b.goaders(wurm), sly.tapped]).toEqual([[me], true]);
+  });
+
+  it("Bident of Thassa makes an opponent's creatures attack on their turn, when that's safe for us", () => {
+    const bident = put(me, read("Bident of Thassa", "Legendary Enchantment Artifact", BIDENT));
+    expect([bident.card.m.ignored, bident.card.m.forceAttack]).toEqual([[], { generic: 1, pips: [["U"]], x: 0 }]);
+    islands(me, 2);
+    const bear = crit(a, "Bear", 2, 2, 2);
+    me.forceAttackOn(a);
+    expect([t.forced.get(a), bident.tapped, a.mustAttack(bear), b.mustAttack(crit(b, "Ox", 3, 3, 3))]).toEqual([me, true, true, false]);
+    expect(me.events.forcedTurns).toBe(1);
+    const hits = attacks(a);
+    expect([hits.length, me.events.forcedAttacks]).toEqual([1, 1]);
+  });
+
+  it("Bident stays unused when the forced attack could hurt us badly", () => {
+    put(me, read("Bident of Thassa", "Legendary Enchantment Artifact", BIDENT));
+    islands(me, 2);
+    me.life = 20;
+    crit(a, "Dragon", 6, 6, 6);
+    me.forceAttackOn(a);
+    expect(t.forced.has(a)).toBe(false);
+  });
+
+  it("a creature dying in a fight between two opponents is counted for us", () => {
+    put(me, read("Goader", "Enchantment", [GOAD_ALL]));
+    tok(a, "Tribble", 2, 2);
+    const blocker = crit(b, "Ox", 3, 3, 3); blocker.card.m.canAttack = false;
+    c.life = 100; me.life = 100;
+    attacks(a);
+    expect([a.creatures().length, me.events.oppCombatKills, me.events.forcedCombatKills]).toEqual([0, 1, 1]); // the Tribble was goaded by us
+  });
+});
+
+it("Sly Instigator's goad is used even on a small creature: the ability costs no card", () => {
+  const sly = put(me, read("Sly Instigator", "2/4 Creature — Human Wizard", SLY)); sly.sick = false;
+  islands(me, 1);
+  const elf = crit(a, "Elf", 1, 1, 1);
+  me.activate(true);
+  expect(a.goaders(elf)).toEqual([me]);
+});
+
+it("a fight between two opponents that nobody forced is counted, but not as one we forced", () => {
+  const ogre = crit(a, "Ogre", 3, 3, 3), ox = crit(b, "Ox", 3, 3, 3), elf = crit(a, "Elf", 1, 1, 1);
+  t.combat = { att: a, def: b, forcedBy: new Set() }; // A attacks B on its own
+  a.removePerm(ogre, "damage", "combat", b, false);
+  b.removePerm(ox, "damage", "combat", a, false);
+  t.combat = { att: a, def: b, forcedBy: new Set([me]) }; // an attack we forced
+  a.removePerm(elf, "damage", "combat", b, false);
+  t.combat = undefined;
+  a.removePerm(crit(a, "Bear", 2, 2, 2), "damage", "burn", b, false); // not in combat
+  expect([me.events.oppCombatKills, me.events.forcedCombatKills, a.events.oppCombatKills ?? 0, c.events.oppCombatKills]).toEqual([3, 1, 0, 3]);
+});
+
+// The goad, gift and Treasure package of the vren_goad list, from each card's Forge script.
+const TROLL = ["# TODO: Improve AI logic. Currently AI will sacrifice even if Troll can't attack at all.","K:Haste","K:Trample","T:Mode$ ChangesZone | Origin$ Any | Destination$ Battlefield | ValidCard$ Card.Self | Execute$ TripleGoat | TriggerDescription$ When CARDNAME enters, target opponent creates three 0/1 white Goat creature tokens.","SVar:TripleGoat:DB$ Token | TokenAmount$ 3 | TokenScript$ w_0_1_goat | ValidTgts$ Opponent | TokenOwner$ Targeted","T:Mode$ Phase | Phase$ BeginCombat | ValidPlayer$ You | Execute$ TrigTap | TriggerZones$ Battlefield | TriggerDescription$ At the beginning of combat on your turn, any opponent may sacrifice a creature. If a player does, tap CARDNAME, you gain 3 life, and you draw a card.","SVar:TrigTap:DB$ Tap | Defined$ Self | UnlessCost$ Sac<1/Creature> | UnlessPayer$ Player.Opponent | UnlessSwitched$ True | UnlessResolveSubs$ WhenPaid | SubAbility$ DBGainLife","SVar:DBGainLife:DB$ GainLife | LifeAmount$ 3 | SubAbility$ DBDraw","SVar:DBDraw:DB$ Draw | Defined$ You"];
+const EYE = ["K:Enchant:Creature","SVar:AttachAILogic:Pump","S:Mode$ Continuous | AffectedDefined$ Enchanted | Affected$ Creature | SetColor$ Black | AddType$ Dragon | RemoveCreatureTypes$ True | SetPower$ 4 | SetToughness$ 2 | AddKeyword$ Flying & Deathtouch | Goad$ True | Description$ Enchanted creature is a black Dragon with base power and toughness 4/2, has flying and deathtouch, and is goaded. (It attacks each combat if able and attacks a player other than you if able.)","T:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Card.Self | Execute$ TrigChangeZone | TriggerDescription$ When CARDNAME is put into a graveyard from the battlefield, return it to its owner's hand.","SVar:TrigChangeZone:DB$ ChangeZone | Origin$ Graveyard | Destination$ Hand | Defined$ TriggeredNewCardLKICopy"];
+const HOUR = ["K:Strive:1 U","A:SP$ ChangeZone | ValidTgts$ Creature | TargetMin$ 0 | TargetMax$ X | Origin$ Battlefield | Destination$ Exile | RememberLKI$ True | SubAbility$ DBRepeat | SpellDescription$ Exile any number of target creatures. For each creature exiled this way, its controller creates a 4/4 blue Sphinx creature token with flying.","SVar:DBRepeat:DB$ RepeatEach | DefinedCards$ DirectRemembered | UseImprinted$ True | RepeatSubAbility$ DBToken | SubAbility$ DBCleanup | ChangeZoneTable$ True","SVar:DBToken:DB$ Token | TokenScript$ u_4_4_sphinx_flying | TokenOwner$ ImprintedController","SVar:DBCleanup:DB$ Cleanup | ClearRemembered$ True","SVar:X:Count$Valid Creature","AI:RemoveDeck:All"];
+const PLAGUE = ["A:SP$ Repeat | RepeatSubAbility$ DBResetCheck | RepeatCheckSVar$ NumPlayerGiveup | RepeatSVarCompare$ LTTotalPlayer | SubAbility$ DBRepeatToken | StackDescription$ REP you_{p:You} | SpellDescription$ Starting with you, each player may pay any amount of life. Repeat this process until no one pays life. Each player creates a 1/1 black Rat creature token for each 1 life they paid this way.","SVar:DBResetCheck:DB$ StoreSVar | SVar$ NumPlayerGiveup | Type$ Number | Expression$ 0 | SubAbility$ DBRepeatChoice","SVar:DBRepeatChoice:DB$ RepeatEach | StartingWith$ You | RepeatSubAbility$ DBChoice | RepeatPlayers$ Player","SVar:DBChoice:DB$ ChooseNumber | Defined$ Remembered | Max$ LifeTotal | AILogic$ Vermin | ListTitle$ amount of life to pay | SubAbility$ DBCheckPaid","SVar:DBCheckPaid:DB$ StoreSVar | SVar$ NumPlayerGiveup | Type$ CountSVar | Expression$ NumPlayerGiveup/Plus.1 | ConditionCheckSVar$ X | ConditionSVarCompare$ EQ0 | SubAbility$ DBStore","SVar:DBStore:DB$ StoreSVar | SVar$ EachPlayer | Type$ AdditiveForEach | Expression$ X | ConditionCheckSVar$ X | UnlessCost$ PayLife<X> | UnlessPayer$ Remembered | UnlessSwitched$ True | UnlessResolveSubs$ WhenNotPaid | SubAbility$ DBGiveUp | SpellDescription$ Pay the chosen amount of life.","SVar:DBGiveUp:DB$ StoreSVar | SVar$ NumPlayerGiveup | Type$ CountSVar | Expression$ NumPlayerGiveup/Plus.1 | ConditionCheckSVar$ X | ConditionSVarCompare$ GE1","SVar:DBRepeatToken:DB$ RepeatEach | ChangeZoneTable$ True | RepeatSubAbility$ DBToken | RepeatPlayers$ Player | SubAbility$ DBFinalReset","SVar:DBToken:DB$ Token | TokenAmount$ LifePaidAmount | TokenScript$ b_1_1_rat | TokenOwner$ Remembered | StackDescription$ None","SVar:DBFinalReset:DB$ StoreSVar | SVar$ NumPlayerGiveup | Type$ Number | Expression$ 0 | SubAbility$ DBResetEach","SVar:DBResetEach:DB$ RepeatEach | RepeatSubAbility$ DBCleanup | RepeatPlayers$ Player","SVar:DBCleanup:DB$ StoreSVar | SVar$ EachPlayer | Type$ Number | Expression$ 0","SVar:NumPlayerGiveup:Number$0","SVar:TotalPlayer:PlayerCountPlayers$Amount","SVar:LifeTotal:PlayerCountRemembered$LifeTotal","SVar:LifePaidAmount:PlayerCountRemembered$SVarAmount","SVar:X:Count$ChosenNumber","AI:RemoveDeck:Random"];
+const KANG = ["K:Chapter:3:DBTap,DBTap,DBPump","SVar:DBTap:DB$ Tap | ValidTgts$ Creature.OppCtrl | TgtPrompt$ For each opponent, select up to one target creature that player controls | TargetMin$ 0 | TargetMax$ OneEach | TargetsForEachPlayer$ True | SubAbility$ DBGoad | SpellDescription$ For each opponent, tap up to one target creature that player controls. Goad those creatures. Until your next turn, whenever any of those creatures deals combat damage to a player, draw a card.","SVar:DBGoad:DB$ Goad | Defined$ Targeted | SubAbility$ DBEffect","SVar:DBEffect:DB$ Effect | Triggers$ DamageTrigger | RememberObjects$ Targeted | Duration$ UntilYourNextTurn","SVar:DamageTrigger:Mode$ DamageDone | ValidSource$ Card.IsRemembered | ValidTarget$ Player | Execute$ TrigDraw | CombatDamage$ True | TriggerDescription$ Until your next turn, whenever any of those creatures deals combat damage to a player, draw a card.","SVar:TrigDraw:DB$ Draw","SVar:DBPump:DB$ Pump | ValidTgts$ Creature.YouCtrl | NumAtt$ +X | NumDef$ +X | ValidTgtsDesc$ creature you control | SubAbility$ DBUnblockable | SpellDescription$ Target creature you control gets +1/+1 until end of turn for each card in your hand and can't be blocked this turn.","SVar:DBUnblockable:DB$ Effect | RememberObjects$ Targeted | ExileOnMoved$ Battlefield | StaticAbilities$ Unblockable","SVar:Unblockable:Mode$ CantBlockBy | ValidAttacker$ Card.IsRemembered | Description$ This creature can't be blocked this turn.","SVar:OneEach:PlayerCountOpponents$Amount","SVar:X:Count$ValidHand Card.YouOwn"];
+const CATAPULT = ["A:AB$ DealDamage | Cost$ 1 T | NumDmg$ 1 | ValidTgts$ Any | SubAbility$ SquirrelToken | SpellDescription$ CARDNAME deals 1 damage to any target. That permanent's controller or that player creates a 1/1 green Squirrel creature token.","SVar:SquirrelToken:DB$ Token | TokenScript$ g_1_1_squirrel | TokenOwner$ TargetedOrController","AI:RemoveDeck:All"];
+const MAEVE = ["A:AB$ Goad | Cost$ 2 U | ValidTgts$ Creature | SubAbility$ DBEffect | SpellDescription$ Goad target creature.","SVar:DBEffect:DB$ Effect | Triggers$ TrigAttacks | RememberObjects$ Targeted | SpellDescription$ Whenever that creature attacks one of your opponents this turn, you draw a card. (A goaded creature attacks each combat if able and attacks a player other than you if able, until your next turn.)","SVar:TrigAttacks:Mode$ Attacks | ValidCard$ Creature.IsRemembered | Attacked$ Opponent | TriggerZones$ Battlefield | Execute$ TrigDraw | TriggerDescription$ Whenever that creature attacks one of your opponents this turn, you draw a card. (A goaded creature attacks each combat if able and attacks a player other than you if able, until your next turn.)","SVar:TrigDraw:DB$ Draw"];
+const IMPETUS = ["K:Enchant:Creature","SVar:AttachAILogic:Pump","S:Mode$ Continuous | AffectedDefined$ Enchanted | Affected$ Creature | AddPower$ 1 | AddToughness$ 1 | Goad$ True | Description$ Enchanted creature gets +1/+1 and is goaded. (It attacks each combat if able and attacks a player other than you if able.)","T:Mode$ Attacks | ValidCard$ Creature.EnchantedBy | Execute$ TrigDraw | TriggerDescription$ Whenever enchanted creature attacks, you draw a card and lose 1 life.","SVar:TrigDraw:DB$ Draw | SubAbility$ DBLoseLife","SVar:DBLoseLife:DB$ LoseLife | Defined$ You | LifeAmount$ 1"];
+const SCREWDRIVER = ["A:AB$ Mana | Cost$ T | Produced$ Any | SpellDescription$ Add one mana of any color.","A:AB$ Tap | Cost$ 1 T | ValidTgts$ Artifact | SpellDescription$ Tap target artifact.","A:AB$ Surveil | Cost$ 2 T | Amount$ 1 | SpellDescription$ Surveil 1. (Look at the top card of your library. You may put that card into your graveyard.)","A:AB$ Goad | Cost$ 3 T | ValidTgts$ Creature | SpellDescription$ Goad target creature. (Until your next turn, it attacks each combat if able and attacks a player other than you if able.)"];
+const SWINDLE = ["A:SP$ Counter | TargetType$ Spell | TgtPrompt$ Select target spell | ValidTgts$ Card | RememberCounteredCMC$ True | SubAbility$ DBTreasureTokens | SpellDescription$ Counter target spell. Create X Treasure tokens, where X is that spell's mana value. (They're artifacts with \"{T}, Sacrifice this token: Add one mana of any color.\")","SVar:DBTreasureTokens:DB$ Token | TokenAmount$ X | TokenScript$ c_a_treasure_sac | TokenOwner$ You | SubAbility$ DBCleanup","SVar:DBCleanup:DB$ Cleanup | ClearRemembered$ True","SVar:X:Count$RememberedNumber"];
+const FYOD = ["A:SP$ Pump | ValidTgts$ Creature | NumAtt$ +2 | SubAbility$ DBAnimate | SpellDescription$ Until end of turn, target creature gets +2/+0 and gains \"When this creature dies, return it to the battlefield tapped under its owner's control and you create a Treasure token.\" (It's an artifact with \"{T}, Sacrifice this token: Add one mana of any color.\")","SVar:DBAnimate:DB$ Animate | Triggers$ TrigChangeZone | Defined$ ParentTarget","SVar:TrigChangeZone:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Card.Self | Execute$ TrigChangeZone2 | TriggerController$ TriggeredCardController | TriggerDescription$ When this creature dies, return it to the battlefield tapped under its owner's control and you create a Treasure token. (It's an artifact with \"{T}, Sacrifice this token: Add one mana of any color.\")","SVar:TrigChangeZone2:DB$ ChangeZone | Origin$ Graveyard | Destination$ Battlefield | Tapped$ True | Defined$ TriggeredNewCardLKICopy | SubAbility$ DBToken","SVar:DBToken:DB$ Token | TokenScript$ c_a_treasure_sac | TokenOwner$ You","SVar:PlayMain1:TRUE"];
+const DISPUTE = ["A:SP$ Draw | Cost$ 1 B Sac<1/Artifact;Creature/artifact or creature> | NumCards$ 2 | SubAbility$ DBToken | StackDescription$ SpellDescription | SpellDescription$ Draw two cards and create a Treasure token. (It's an artifact with \"{T}, Sacrifice this token: Add one mana of any color.\")","SVar:DBToken:DB$ Token | TokenScript$ c_a_treasure_sac | TokenOwner$ You"];
+const PLUNDERER = ["T:Mode$ ChangesZone | Origin$ Battlefield | Destination$ Graveyard | ValidCard$ Creature.Other+YouCtrl | TriggerZones$ Battlefield | Execute$ TrigToken | TriggerDescription$ Whenever another creature you control dies, create a Treasure token. (It's an artifact with \"{T}, Sacrifice this token: Add one mana of any color.\")","SVar:TrigToken:DB$ Token | TokenScript$ c_a_treasure_sac | TokenOwner$ You"];
+const STRIX = ["A:SP$ Counter | TargetType$ Spell | TgtPrompt$ Select target artifact, creature, or planeswalker spell | ValidTgts$ Artifact,Creature,Planeswalker | SubAbility$ DBToken | SpellDescription$ Counter target artifact, creature, or planeswalker spell.","SVar:DBToken:DB$ Token | TokenOwner$ TargetedController | TokenScript$ u_2_2_bird_flying | SpellDescription$ Its controller creates a 2/2 blue Bird creature token with flying."];
+const PACKAGE: [string, string, string[]][] = [["Clackbridge Troll", "8/8 Creature — Troll", TROLL], ["Eye of Nidhogg", "Legendary Enchantment — Aura", EYE], ["Hour of Need", "Instant", HOUR],
+  ["Plague of Vermin", "Sorcery", PLAGUE], ["Kang Dynasty", "Enchantment — Saga", KANG], ["Acorn Catapult", "Artifact", CATAPULT], ["Maeve, Insidious Singer", "3/4 Legendary Creature — Siren", MAEVE],
+  ["Coercive Impetus", "Enchantment — Aura", IMPETUS], ["Laser Screwdriver", "Artifact", SCREWDRIVER], ["Spell Swindle", "Instant", SWINDLE], ["Fake Your Own Death", "Instant", FYOD],
+  ["Deadly Dispute", "Instant", DISPUTE], ["Pitiless Plunderer", "1/4 Creature — Human Pirate", PLUNDERER], ["Strix Serenade", "Instant", STRIX]];
+const pkg = (name: string) => { const [n, ty, l] = PACKAGE.find((x) => x[0] === name)!; return read(n, ty, l); };
+const treasures = (p: any) => p.bf.filter((x: any) => x.token === "Treasure").length;
+
+describe("goad, gifts and Treasure (vren_goad)", () => {
+  it("every card of the package is read in full", () => {
+    expect(PACKAGE.map(([n]) => [n, pkg(n).m.ignored])).toEqual(PACKAGE.map(([n]) => [n, []]));
+  });
+
+  it("Clackbridge Troll gives its three Goats to the opponent with the least power", () => {
+    crit(a, "Ogre", 3, 3, 3); crit(c, "Ox", 4, 4, 4);
+    put(me, pkg("Clackbridge Troll"));
+    expect([a.creatures().length, b.creatures().map((x: any) => `${b.powerOf(x)}/${b.toughnessOf(x)}`), c.creatures().length]).toEqual([1, ["0/1", "0/1", "0/1"], 1]);
+  });
+
+  it("Clackbridge Troll: at our beginning of combat an opponent gives up a cheap creature to tap it, and we gain 3 and draw", () => {
+    put(me, vren());
+    crit(a, "Ogre", 3, 3, 3); crit(c, "Ox", 4, 4, 4);
+    const troll = put(me, pkg("Clackbridge Troll")); // the Goats go to B
+    a.life = 10; // the lowest life, but nothing cheap to give
+    t.fire({ kind: "phase", phase: "BeginCombat", player: a }); // not on another player's turn
+    expect(troll.tapped).toBe(false);
+    const hand = me.hand.length;
+    t.fire({ kind: "phase", phase: "BeginCombat", player: me });
+    expect([b.creatures().length, troll.tapped, me.life, me.hand.length - hand]).toEqual([2, true, 43, 1]);
+    expect(t.left.filter((x: any) => x.to === "Exile" && x.ctl === b).length).toBe(1); // Vren exiled the Goat: a Rat at the end step
+  });
+
+  it("Clackbridge Troll attacks when no opponent has a creature cheap enough to give up", () => {
+    const troll = put(me, pkg("Clackbridge Troll"));
+    for (const q of [a, b, c]) q.bf = q.bf.filter((x: any) => !x.token);
+    crit(a, "Ogre", 3, 3, 3);
+    t.fire({ kind: "phase", phase: "BeginCombat", player: me });
+    expect([troll.tapped, me.life]).toEqual([false, 40]);
+  });
+
+  it("Eye of Nidhogg makes an opponent's creature a goaded 4/2 flying Dragon, and returns to our hand when Vren exiles it", () => {
+    put(me, vren());
+    const ox = crit(a, "Ox", 3, 3, 3);
+    const eye = put(me, pkg("Eye of Nidhogg"));
+    expect([eye.attachedTo, a.goaders(ox), a.powerOf(ox), a.toughnessOf(ox), a.kw(ox, "Flying")]).toEqual([ox.uid, [me], 4, 2, true]);
+    a.removePerm(ox, "destroy", "test", me, false);
+    expect([a.exile.map((x: any) => x.name), me.hand.map((x: any) => x.name), me.graveyard.length, me.bf.includes(eye)]).toEqual([["Ox"], ["Eye of Nidhogg"], 0, false]);
+  });
+
+  it("Hour of Need exiles each creature worth more than the 4/4 flying Sphinx it gives, paying strive for each beyond the first", () => {
+    crit(a, "Dragon", 7, 7, 7); crit(b, "Titan", 6, 6, 6); const elf = crit(c, "Elf", 1, 1, 1);
+    const hour = pkg("Hour of Need");
+    me.hand.push(hour);
+    islands(me, 5);
+    expect(me.otherWays().filter((x: any) => x.name === "Hour of Need").map((x: any) => x.times)).toEqual([1]); // two worth it: one strive
+    const card = me.otherWays().find((x: any) => x.name === "Hour of Need");
+    const how = me.castable(card, false);
+    me.cast(card, false, how.cost, how.x, []);
+    expect([a.exile.map((x: any) => x.name), b.exile.map((x: any) => x.name), c.bf.includes(elf)]).toEqual([["Dragon"], ["Titan"], true]);
+    expect([a, b].map((q) => q.creatures().map((x: any) => `${q.powerOf(x)}/${q.toughnessOf(x)} ${q.kw(x, "Flying") ? "flying" : ""}`))).toEqual([["4/4 flying"], ["4/4 flying"]]);
+    expect(me.lands().filter((l: any) => l.tapped).length).toBe(3); // {1} as written here, plus {1}{U} of strive
+  });
+
+  it("Plague of Vermin: we pay up to 10 life keeping 20, each opponent matches what it can spare above 20, and everyone gets that many Rats", () => {
+    a.life = 40; b.life = 25; c.life = 12;
+    me.resolve(pkg("Plague of Vermin").m.spell, "Plague of Vermin");
+    expect([me.life, a.life, b.life, c.life]).toEqual([30, 30, 20, 12]);
+    expect([me, a, b, c].map((p) => p.creatures().filter((x: any) => x.card.m.subtypes.includes("Rat")).length)).toEqual([10, 10, 5, 0]);
+  });
+
+  it("Plague of Vermin waits while we have little life to spare", () => {
+    const plague = pkg("Plague of Vermin");
+    swamps(me, 2);
+    me.life = 24; // only 4 to spare above 20
+    expect(me.castable(plague, false)).toBeNull();
+    me.life = 40;
+    expect(me.castable(plague, false)).not.toBeNull();
+  });
+
+  it("Kang Dynasty is cast whenever an opponent has a creature, taps and goads one of each opponent's, and draws us a card when one hits", () => {
+    const kang = pkg("Kang Dynasty");
+    expect(me.interactionScore(kang.m)).toBeLessThan(0);
+    const ogre = crit(a, "Ogre", 3, 3, 3), bear = crit(a, "Bear", 2, 2, 2), elf = crit(b, "Elf", 1, 1, 1);
+    expect(me.interactionScore(kang.m)).toBeGreaterThanOrEqual(0);
+    put(me, kang);
+    expect([ogre.tapped, a.goaders(ogre), bear.tapped, elf.tapped, b.goaders(elf)]).toEqual([true, [me], false, true, [me]]);
+    ogre.tapped = false; // A's untap step
+    const hand = me.hand.length;
+    const hits = attacks(a);
+    expect(hits.find((x) => x.who === ogre)?.at === me).toBe(false);
+    expect(me.hand.length - hand).toBe(1);
+    // Chapter II, after our next draw: the same again (the draws from chapter I end as that turn begins).
+    me.takeTurn(2);
+    expect([me.bf.find((x: any) => x.card.name === "Kang Dynasty")?.lore, ogre.goadDraw, elf.goadDraw]).toEqual([2, me, me]);
+    me.bf = me.bf.filter((x: any) => x.card.name !== "Kang Dynasty");
+    me.takeTurn(3);
+    expect([ogre.goadDraw, elf.goadDraw, a.goaders(ogre)]).toEqual([undefined, undefined, []]);
+  });
+
+  it("Acorn Catapult is cast with nothing to target, and kills a 1-toughness creature worth more than the Squirrel it gives", () => {
+    const cat = pkg("Acorn Catapult");
+    expect(cat.m.hold).toBeNull();
+    const p = put(me, cat);
+    lands(me, 1);
+    const sq = tok(a, "Squirrel", 1, 1);
+    me.activate(false);
+    expect([p.tapped, a.bf.includes(sq)]).toEqual([false, true]); // a Squirrel for a Squirrel: not worth it
+    const elf = crit(b, "Elf", 1, 1, 1);
+    me.activate(false);
+    expect([p.tapped, b.bf.includes(elf), b.creatures().map((x: any) => x.card.name)]).toEqual([true, false, ["Squirrel token"]]);
+  });
+
+  it("Acorn Catapult isn't fired with nothing worth hitting, at a creature or a player", () => {
+    const p = put(me, pkg("Acorn Catapult"));
+    lands(me, 1);
+    me.activate(false);
+    expect([p.tapped, a.life, a.creatures().length]).toEqual([false, 40, 0]);
+  });
+
+  it("Acorn Catapult with Vren out: an opponent's lone Squirrel is worth shooting, since it becomes our Rat", () => {
+    put(me, vren());
+    const p = put(me, pkg("Acorn Catapult"));
+    lands(me, 1);
+    const sq = tok(a, "Squirrel", 1, 1);
+    me.activate(false);
+    expect([p.tapped, a.bf.includes(sq), a.exile.length + t.left.filter((x: any) => x.to === "Exile").length > 0]).toEqual([true, false, true]);
+    endStep(me);
+    expect(rats(me).length).toBe(1);
+  });
+
+  it("Maeve is cast with nothing to target, and goads an opponent's biggest attacker as their turn begins; we draw when it attacks someone else", () => {
+    const maeve = pkg("Maeve, Insidious Singer");
+    expect(maeve.m.hold).toBeNull();
+    put(me, maeve);
+    islands(me, 3);
+    const ogre = crit(a, "Ogre", 3, 3, 3);
+    crit(a, "Elf", 1, 1, 1);
+    me.activate(false);
+    expect(a.goaders(ogre)).toEqual([]); // not on our own turn
+    me.beforeTurnOf(a);
+    expect([a.goaders(ogre), ogre.attackDraw, me.events.goaded]).toEqual([[me], me, 1]);
+    const hand = me.hand.length;
+    const hits = attacks(a);
+    expect(hits.find((x) => x.who === ogre)?.at === me).toBe(false);
+    expect(me.hand.length - hand).toBe(1);
+  });
+
+  it("Coercive Impetus goes on an opponent's creature, goads it, and draws us a card each time it attacks", () => {
+    const ox = crit(a, "Ox", 3, 3, 3);
+    const aura = put(me, pkg("Coercive Impetus"));
+    expect([aura.attachedTo, a.goaders(ox), a.powerOf(ox)]).toEqual([ox.uid, [me], 4]);
+    const hand = me.hand.length;
+    t.fire({ kind: "attacks", attacker: ox, ctl: a, defender: b });
+    expect(me.hand.length - hand).toBe(1);
+  });
+
+  it("Laser Screwdriver makes mana, and its goad mode is used on an opponent's creature with spare mana", () => {
+    const ls = put(me, pkg("Laser Screwdriver"));
+    expect(ls.card.m.mana).toBeTruthy();
+    lands(me, 3);
+    const wurm = crit(b, "Wurm", 6, 6, 6);
+    me.activate(true);
+    expect([b.goaders(wurm), ls.tapped]).toEqual([[me], true]);
+  });
+
+  it("Laser Screwdriver's goad waits for the spells: in the first main phase it gets only the mana they leave", () => {
+    const ls = put(me, pkg("Laser Screwdriver"));
+    lands(me, 3);
+    const wurm = crit(b, "Wurm", 6, 6, 6);
+    const ogre = read("Ogre", "3/3 Creature — Ogre", []); ogre.m = { ...ogre.m, cost: { generic: 3, pips: [], x: 0 }, mv: 3 };
+    me.hand.push(ogre);
+    me.main("main 1");
+    expect([me.bf.some((x: any) => x.card.name === "Ogre"), b.goaders(wurm), ls.tapped]).toEqual([true, [], false]);
+    lands(me, 3);
+    me.main("main 1");
+    expect([b.goaders(wurm), ls.tapped]).toEqual([[me], true]);
+  });
+
+  it("Spell Swindle counters a spell worth stopping and makes Treasures equal to its mana value", () => {
+    me.hand.push(pkg("Spell Swindle"));
+    lands(me, 1);
+    const bomb = read("Bomb", "8/8 Creature — Dragon", ["K:Flying"]); bomb.m = { ...bomb.m, mv: 6 };
+    expect(me.tryCounter(a, bomb)).toBe(true);
+    expect(treasures(me)).toBe(6);
+  });
+
+  it("Strix Serenade counters only artifact, creature and planeswalker spells, and the caster gets a 2/2 flying Bird", () => {
+    me.hand.push(pkg("Strix Serenade"));
+    lands(me, 2);
+    crit(me, "Wurm", 6, 6, 6); crit(me, "Hydra", 5, 5, 5);
+    const wipe = read("Wipe", "Sorcery", ["A:SP$ DestroyAll | ValidCards$ Creature | SpellDescription$ Destroy all creatures."]); wipe.m = { ...wipe.m, mv: 4 };
+    expect(me.tryCounter(a, wipe)).toBe(false);
+    const bomb = read("Bomb", "8/8 Creature — Dragon", ["K:Flying"]); bomb.m = { ...bomb.m, mv: 6 };
+    expect(me.tryCounter(a, bomb)).toBe(true);
+    expect(a.creatures().map((x: any) => `${a.powerOf(x)}/${a.toughnessOf(x)} ${a.kw(x, "Flying") ? "flying" : ""}`)).toEqual(["2/2 flying"]);
+    // The wipe was worth countering: a counterspell for any spell takes it.
+    me.hand.push(read("Counterspell", "Instant", ["A:SP$ Counter | TargetType$ Spell | ValidTgts$ Card | SpellDescription$ Counter target spell."]));
+    expect(me.tryCounter(a, wipe)).toBe(true);
+  });
+
+  it("Fake Your Own Death returns our creature tapped when it dies, with a Treasure", () => {
+    const bear = crit(me, "Bear", 2, 2, 2);
+    me.resolve(pkg("Fake Your Own Death").m.spell, "Fake Your Own Death");
+    destroy(me, bear);
+    expect([me.creatures().map((x: any) => [x.card.name, x.tapped]), treasures(me)]).toEqual([[["Bear", true]], 1]);
+  });
+
+  it("Deadly Dispute sacrifices a Treasure or a token, never something valuable, then draws two and makes a Treasure", () => {
+    const dd = read("Deadly Dispute", "Instant", DISPUTE, "As an additional cost to cast this spell, sacrifice an artifact or creature.\nDraw two cards and create a Treasure token.");
+    lands(me, 2);
+    crit(me, "Wurm", 6, 6, 6);
+    expect(me.castable(dd, false)).toBeNull(); // only the Wurm to give
+    me.treasure(1, false, "test");
+    expect(me.castable(dd, false)).not.toBeNull();
+    const hand = me.hand.length;
+    me.resolve(dd.m.spell, "Deadly Dispute");
+    expect([me.hand.length - hand, treasures(me), me.creatures().length]).toEqual([2, 1, 1]);
+  });
+
+  it("Pitiless Plunderer makes a Treasure when another creature of ours dies", () => {
+    put(me, pkg("Pitiless Plunderer"));
+    destroy(me, tok(me, "Rat", 1, 1));
+    expect(treasures(me)).toBe(1);
+  });
+});

@@ -32,7 +32,7 @@
     // The newest result for each pair of cards.
     const seen = new Set<string>();
     const tests = now.filter((s) => { const k = `${s.swap!.out}|${s.swap!.in}`; return !seen.has(k) && !!seen.add(k); })
-      .map((s) => ({ ...s.swap!, gap: s.gaps.length > 0, tally: s.cards[s.swap!.in]!, ...effectOf(s.cards[s.swap!.in]!) }));
+      .map((s) => ({ ...s.swap!, gap: s.gaps.length > 0, without: s.minor?.[s.swap!.in] ?? [], tally: s.cards[s.swap!.in]!, ...effectOf(s.cards[s.swap!.in]!) }));
     const sure = standOut(Object.fromEntries(tests.filter((t) => !t.gap).map((t) => [`${t.out}|${t.in}`, t.p])));
     return tests.map((t) => ({ ...t, verdict: t.gap ? "not fully simulated" : !sure.has(`${t.out}|${t.in}`) ? "can't tell" : t.change > 0 ? "▲ better" : "▼ worse" }));
   });
@@ -114,7 +114,7 @@
           <tbody>
             {#each swaps as s (`${s.out}|${s.in}`)}
               <tr>
-                <td>{s.out}</td><td>{s.in}</td><td class="num">{pts(s.change)} <span class="dim">{margin(s.margin)}</span></td>
+                <td>{s.out}</td><td>{s.in}{#if s.without.length}<span class="part">without {s.without.join(", ")}</span>{/if}</td><td class="num">{pts(s.change)} <span class="dim">{margin(s.margin)}</span></td>
                 <td class:helps={s.verdict === "▲ better"} class:hurts={s.verdict === "▼ worse"}>{s.verdict}</td><td class="num">{s.tally.n.toLocaleString()}</td>
               </tr>
             {/each}
